@@ -1,0 +1,296 @@
+package cleaner
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"f-man/internal/apps"
+)
+
+func writeSizedFile(t *testing.T, path string, size int) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, make([]byte, size), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func TestUninstallFlatpakAndRPMCommands(t *testing.T) {
+	t.Run("flatpak without delete-data", func(t *testing.T) {
+		var gotCmd string
+		c := &Cleaner{
+			HomeDir: t.TempDir(),
+			Run: func(name string, args ...string) ([]byte, error) {
+				gotCmd = name + " " + strings.Join(args, " ")
+				return nil, nil
+			},
+		}
+
+		res := c.UninstallApp(UninstallOptions{
+			App: apps.App{ID: "org.gimp.GIMP", Source: apps.SourceFlatpak, SizeBytes: 500},
+		})
+		if res.Err != nil {
+			t.Fatalf("unexpected err: %v", res.Err)
+		}
+		if want := "flatpak uninstall -y org.gimp.GIMP"; gotCmd != want {
+			t.Errorf("cmd = %q, want %q", gotCmd, want)
+		}
+		if res.FreedBytes != 500 {
+			t.Errorf("FreedBytes = %d, want 500", res.FreedBytes)
+		}
+	})
+
+	t.Run("flatpak with delete-data", func(t *testing.T) {
+		var gotCmd string
+		c := &Cleaner{
+			HomeDir: t.TempDir(),
+			Run: func(name string, args ...string) ([]byte, error) {
+				gotCmd = name + " " + strings.Join(args, " ")
+				return nil, nil
+			},
+		}
+
+		res := c.UninstallApp(UninstallOptions{
+			App:               apps.App{ID: "com.spotify.Client", Source: apps.SourceFlatpak},
+			DeleteFlatpakData: true,
+		})
+		if res.Err != nil {
+			t.Fatalf("unexpected err: %v", res.Err)
+		}
+		if want := "flatpak uninstall -y --delete-data com.spotify.Client"; gotCmd != want {
+			t.Errorf("cmd = %q, want %q", gotCmd, want)
+		}
+	})
+
+	t.Run("rpm remove command", func(t *testing.T) {
+		var gotCmd string
+		c := &Cleaner{
+			HomeDir: t.TempDir(),
+			Run: func(name string, args ...string) ([]byte, error) {
+				gotCmd = name + " " + strings.Join(args, " ")
+				return nil, nil
+			},
+		}
+
+		res := c.UninstallApp(UninstallOptions{
+			App: apps.App{ID: "firefox", Source: apps.SourceRPM, SizeBytes: 1200},
+		})
+		if res.Err != nil {
+			t.Fatalf("unexpected err: %v", res.Err)
+		}
+		if want := "sudo dnf remove -y firefox"; gotCmd != want {
+			t.Errorf("cmd = %q, want %q", gotCmd, want)
+		}
+		if res.FreedBytes != 1200 {
+			t.Errorf("FreedBytes = %d, want 1200", res.FreedBytes)
+		}
+	})
+}
+
+func TestUninstallAppImageAndResidue(t *testing.T) {
+	home := t.TempDir()
+	appPath := filepath.Join(home, "Applications", "Obsidian.AppImage")
+	cfgDir := filepath.Join(home, ".config", "obsidian")
+	writeSizedFile(t, appPath, 300)
+	writeSizedFile(t, filepath.Join(cfgDir, "settings.json"), 150)
+
+	c := &Cleaner{HomeDir: home}
+	res := c.UninstallApp(UninstallOptions{
+		App:          apps.App{ID: appPath, Source: apps.SourceAppImage},
+		ResiduePaths: []string{cfgDir},
+	})
+	if res.Err != nil {
+		t.Fatalf("unexpected err: %v", res.Err)
+	}
+	if len(res.Warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", res.Warnings)
+	}
+	if res.FreedBytes != 450 {
+		t.Errorf("FreedBytes = %d, want 450", res.FreedBytes)
+	}
+	if _, err := os.Lstat(appPath); !os.IsNotExist(err) {
+		t.Errorf("expected AppImage to be deleted, stat err = %v", err)
+	}
+	if _, err := os.Lstat(cfgDir); !os.IsNotExist(err) {
+		t.Errorf("expected residue dir to be deleted, stat err = %v", err)
+	}
+}
+
+func TestResidueProtectedPathRejection(t *testing.T) {
+	home := t.TempDir()
+	tmp := t.TempDir()
+	configDir := filepath.Join(home, ".config")
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink inside ~/.cache pointing directly to ~/.config.
+	escapeLink := filepath.Join(home, ".cache", "badlink")
+	if err := os.MkdirAll(filepath.Dir(escapeLink), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(configDir, escapeLink); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+
+	c := &Cleaner{
+		HomeDir:  home,
+		TempDirs: []string{tmp},
+		Run:      func(name string, args ...string) ([]byte, error) { return nil, nil },
+	}
+
+	badPaths := []string{
+		"/",
+		home,
+		configDir,
+		filepath.Join(home, ".local"),
+		filepath.Join(home, ".local", "share"),
+		filepath.Join(home, ".cache"),
+		filepath.Join(home, ".local", "state"),
+		filepath.Join(home, ".var"),
+		filepath.Join(home, ".var", "app"),
+		"/tmp",
+		tmp,
+		"relative/path",
+		filepath.Join(home, ".config", "does-not-exist"),
+		escapeLink,
+	}
+
+	res := c.UninstallApp(UninstallOptions{
+		App:          apps.App{ID: "firefox", Source: apps.SourceRPM},
+		ResiduePaths: badPaths,
+	})
+	if res.Err != nil {
+		t.Fatalf("unexpected err: %v", res.Err)
+	}
+	if len(res.Warnings) != len(badPaths) {
+		t.Fatalf("got %d warnings (%v), want %d", len(res.Warnings), res.Warnings, len(badPaths))
+	}
+	if _, err := os.Stat(configDir); err != nil {
+		t.Errorf("protected configDir must still exist: %v", err)
+	}
+}
+
+func TestDryRunDoesNotMutate(t *testing.T) {
+	home := t.TempDir()
+	appPath := filepath.Join(home, "Applications", "Tool.AppImage")
+	cfgFile := filepath.Join(home, ".config", "tool", "conf")
+	writeSizedFile(t, appPath, 200)
+	writeSizedFile(t, cfgFile, 100)
+
+	var cmdCalled bool
+	c := &Cleaner{
+		HomeDir: home,
+		DryRun:  true,
+		Run: func(name string, args ...string) ([]byte, error) {
+			cmdCalled = true
+			return nil, nil
+		},
+	}
+
+	res := c.UninstallApp(UninstallOptions{
+		App:          apps.App{ID: appPath, Source: apps.SourceAppImage},
+		ResiduePaths: []string{filepath.Dir(cfgFile)},
+		DryRun:       true,
+	})
+	if !res.DryRun || res.Err != nil || res.FreedBytes != 0 {
+		t.Fatalf("unexpected dry-run result: %+v", res)
+	}
+	if cmdCalled {
+		t.Error("command runner must not be called in dry-run mode")
+	}
+	if _, err := os.Stat(appPath); err != nil {
+		t.Errorf("AppImage must not be removed in dry-run: %v", err)
+	}
+	if _, err := os.Stat(cfgFile); err != nil {
+		t.Errorf("residue file must not be removed in dry-run: %v", err)
+	}
+}
+
+func TestPlanCleanupAndPartialFailureIsolation(t *testing.T) {
+	home := t.TempDir()
+	dnfCache := filepath.Join(t.TempDir(), "dnf-cache")
+	writeSizedFile(t, filepath.Join(dnfCache, "pkg.rpm"), 1000)
+	writeSizedFile(t, filepath.Join(home, ".cache", "thumbnails", "normal", "a.png"), 400)
+	writeSizedFile(t, filepath.Join(home, ".local", "share", "Trash", "files", "old.txt"), 250)
+	writeSizedFile(t, filepath.Join(home, ".local", "share", "Trash", "info", "old.txt.trashinfo"), 50)
+
+	c := &Cleaner{
+		HomeDir:      home,
+		DNFCacheDirs: []string{dnfCache},
+		LookPath: func(file string) (string, error) {
+			if file == "dnf" || file == "flatpak" {
+				return "/usr/bin/" + file, nil
+			}
+			return "", errors.New("not found")
+		},
+		Run: func(name string, args ...string) ([]byte, error) {
+			if name == "sudo" && len(args) > 0 && args[0] == "dnf" {
+				return nil, errors.New("permission denied")
+			}
+			return nil, nil
+		},
+	}
+
+	targets, warnings := c.PlanCleanup()
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	if len(targets) != 5 {
+		t.Fatalf("got %d targets, want 5", len(targets))
+	}
+
+	byID := make(map[string]CleanupTarget, len(targets))
+	for _, tgt := range targets {
+		byID[tgt.ID] = tgt
+	}
+	if byID[TargetDNFCache].EstimatedBytes != 1000 || !byID[TargetDNFCache].Available {
+		t.Errorf("unexpected dnf-cache target: %+v", byID[TargetDNFCache])
+	}
+	if byID[TargetThumbnails].EstimatedBytes != 400 || !byID[TargetThumbnails].Available {
+		t.Errorf("unexpected thumbnails target: %+v", byID[TargetThumbnails])
+	}
+	if byID[TargetTrash].EstimatedBytes != 300 || !byID[TargetTrash].Available {
+		t.Errorf("unexpected trash target: %+v", byID[TargetTrash])
+	}
+	if byID[TargetJournal].Available {
+		t.Errorf("expected journal target to be unavailable")
+	}
+
+	// Execute all targets; dnf-cache fails, others must still succeed/skip cleanly.
+	results := c.RunCleanup(targets, false)
+	if len(results) != 5 {
+		t.Fatalf("got %d results, want 5", len(results))
+	}
+
+	resByID := make(map[string]ActionResult, len(results))
+	for _, r := range results {
+		resByID[r.Target] = r
+	}
+
+	if resByID[TargetDNFCache].Err == nil {
+		t.Error("expected dnf-cache failure")
+	}
+	if resByID[TargetFlatpakUnused].Err != nil {
+		t.Errorf("flatpak-unused should succeed despite dnf-cache error: %v", resByID[TargetFlatpakUnused].Err)
+	}
+	if resByID[TargetThumbnails].Err != nil || resByID[TargetThumbnails].FreedBytes != 400 {
+		t.Errorf("unexpected thumbnails result: %+v", resByID[TargetThumbnails])
+	}
+	if resByID[TargetTrash].Err != nil || resByID[TargetTrash].FreedBytes != 300 {
+		t.Errorf("unexpected trash result: %+v", resByID[TargetTrash])
+	}
+	if !resByID[TargetJournal].Skipped {
+		t.Errorf("expected unavailable journal target to be skipped: %+v", resByID[TargetJournal])
+	}
+
+	// Base thumbnails dir must still exist after clearing its contents.
+	if _, err := os.Stat(filepath.Join(home, ".cache", "thumbnails")); err != nil {
+		t.Errorf("thumbnails base dir should be preserved: %v", err)
+	}
+}
