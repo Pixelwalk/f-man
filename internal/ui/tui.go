@@ -383,7 +383,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.cleanWarnings = msg.warnings
 		m.cleanSelected = make(map[int]bool, len(m.cleanTargets))
 		for i, tgt := range m.cleanTargets {
-			if tgt.Available {
+			if tgt.Available && tgt.ID != cleaner.TargetOrphanPackages {
 				m.cleanSelected[i] = true
 			}
 		}

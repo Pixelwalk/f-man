@@ -275,14 +275,15 @@ func TestModelCleanFlow(t *testing.T) {
 		targets: []cleaner.CleanupTarget{
 			{ID: cleaner.TargetThumbnails, Label: "Thumbnail Cache", Available: true, EstimatedBytes: 4096},
 			{ID: cleaner.TargetTrash, Label: "User Trash", Available: false},
+			{ID: cleaner.TargetOrphanPackages, Label: "Unused / Orphan Packages (3 found)", Available: true},
 		},
 	})
 	m = updated.(*model)
 	if m.screen != screenCleanList {
 		t.Fatalf("expected screenCleanList, got %v", m.screen)
 	}
-	if !m.cleanSelected[0] || m.cleanSelected[1] {
-		t.Fatalf("expected only available target selected, got %v", m.cleanSelected)
+	if !m.cleanSelected[0] || m.cleanSelected[1] || m.cleanSelected[2] {
+		t.Fatalf("expected only safe available cache selected and orphans unchecked, got %v", m.cleanSelected)
 	}
 
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})

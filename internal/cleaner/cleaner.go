@@ -10,16 +10,18 @@ import (
 	"strings"
 
 	"f-man/internal/apps"
+	"f-man/internal/sysinfo"
 )
 
 const (
-	TargetDNFCache      = "dnf-cache"
-	TargetAPTCache      = "apt-cache"
-	TargetPacmanCache   = "pacman-cache"
-	TargetFlatpakUnused = "flatpak-unused"
-	TargetThumbnails    = "thumbnails"
-	TargetTrash         = "trash"
-	TargetJournal       = "journal"
+	TargetDNFCache       = "dnf-cache"
+	TargetAPTCache       = "apt-cache"
+	TargetPacmanCache    = "pacman-cache"
+	TargetOrphanPackages = "orphan-packages"
+	TargetFlatpakUnused  = "flatpak-unused"
+	TargetThumbnails     = "thumbnails"
+	TargetTrash          = "trash"
+	TargetJournal        = "journal"
 )
 
 // CommandRunner executes an external command and returns its combined output.
@@ -344,7 +346,114 @@ func (c *Cleaner) PlanCleanup() ([]CleanupTarget, []apps.Warning) {
 	}
 	targets = append(targets, journalTarget)
 
+	// 6. Unused / orphan packages (opt-in in UI)
+	if orphanTarget, ok := c.planOrphanPackages(); ok {
+		targets = append(targets, orphanTarget)
+	}
+
 	return targets, warnings
+}
+
+func (c *Cleaner) planOrphanPackages() (CleanupTarget, bool) {
+	info := sysinfo.Detect(c.lookPath)
+	pm := info.Primary()
+	if pm == sysinfo.PMNone {
+		return CleanupTarget{}, false
+	}
+
+	tgt := CleanupTarget{
+		ID:        TargetOrphanPackages,
+		Label:     "Unused / Orphan Packages",
+		Kind:      "packages",
+		Available: true,
+	}
+
+	switch pm {
+	case sysinfo.PMDNF:
+		out, _ := c.runner()("dnf", "autoremove", "--assumeno")
+		if n, ok := countDNFOrphans(string(out)); ok {
+			tgt.Label = fmt.Sprintf("Unused / Orphan Packages (%d found)", n)
+		}
+	case sysinfo.PMAPT:
+		out, _ := c.runner()("apt-get", "-s", "autoremove")
+		if n, ok := countAPTOrphans(string(out)); ok {
+			tgt.Label = fmt.Sprintf("Unused / Orphan Packages (%d found)", n)
+		}
+	case sysinfo.PMPacman:
+		out, err := c.runner()("pacman", "-Qdtq")
+		if err == nil || len(bytesTrimSpace(out)) > 0 {
+			orphans := parseNonEmptyLines(string(out))
+			tgt.Label = fmt.Sprintf("Unused / Orphan Packages (%d found)", len(orphans))
+		}
+	}
+
+	return tgt, true
+}
+
+func bytesTrimSpace(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
+}
+
+func parseNonEmptyLines(output string) []string {
+	var out []string
+	for _, line := range strings.Split(output, "\n") {
+		if s := strings.TrimSpace(line); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// countDNFOrphans parses DNF autoremove --assumeno output for the number of
+// unused packages to remove.
+func countDNFOrphans(output string) (int, bool) {
+	lower := strings.ToLower(output)
+	if strings.Contains(lower, "nothing to do") {
+		return 0, true
+	}
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		tl := strings.ToLower(trimmed)
+		if strings.HasPrefix(tl, "remove ") {
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 2 {
+				var n int
+				if _, err := fmt.Sscanf(fields[1], "%d", &n); err == nil {
+					return n, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+// countAPTOrphans parses `apt-get -s autoremove` output for packages to remove.
+func countAPTOrphans(output string) (int, bool) {
+	var remvCount int
+	var sawSummary bool
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "Remv ") {
+			remvCount++
+			continue
+		}
+		if strings.Contains(trimmed, " to remove") {
+			sawSummary = true
+			for _, part := range strings.Split(trimmed, ",") {
+				p := strings.TrimSpace(part)
+				if strings.HasSuffix(p, "to remove") {
+					var n int
+					if _, err := fmt.Sscanf(p, "%d", &n); err == nil {
+						return n, true
+					}
+				}
+			}
+		}
+	}
+	if remvCount > 0 || sawSummary {
+		return remvCount, true
+	}
+	return 0, false
 }
 
 // RunCleanup executes each target independently so a failure in one does not
@@ -456,6 +565,43 @@ func (c *Cleaner) runSingleCleanup(target CleanupTarget, dryRun bool) ActionResu
 			return res
 		}
 		res.FreedBytes = target.EstimatedBytes
+
+	case TargetOrphanPackages:
+		if dryRun {
+			return res
+		}
+		pm := sysinfo.Detect(c.lookPath).Primary()
+		switch pm {
+		case sysinfo.PMDNF:
+			if _, err := c.runner()("sudo", "dnf", "autoremove", "-y"); err != nil {
+				res.Err = fmt.Errorf("dnf autoremove failed: %w", err)
+				return res
+			}
+		case sysinfo.PMAPT:
+			if _, err := c.runner()("sudo", "apt", "autoremove", "-y"); err != nil {
+				res.Err = fmt.Errorf("apt autoremove failed: %w", err)
+				return res
+			}
+		case sysinfo.PMPacman:
+			out, err := c.runner()("pacman", "-Qdtq")
+			orphans := parseNonEmptyLines(string(out))
+			if err != nil && len(orphans) == 0 {
+				// pacman -Qdtq exits 1 when there are no orphans.
+				res.Skipped = true
+				return res
+			}
+			if len(orphans) == 0 {
+				res.Skipped = true
+				return res
+			}
+			args := append([]string{"pacman", "-Rns", "--noconfirm"}, orphans...)
+			if _, err := c.runner()("sudo", args...); err != nil {
+				res.Err = fmt.Errorf("pacman -Rns failed: %w", err)
+				return res
+			}
+		default:
+			res.Skipped = true
+		}
 
 	default:
 		res.Skipped = true

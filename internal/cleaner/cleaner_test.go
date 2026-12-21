@@ -437,9 +437,136 @@ func TestMultiDistroUninstallAndCleanup(t *testing.T) {
 			t.Errorf("unexpected pacman-cache target: %+v", byID[TargetPacmanCache])
 		}
 
+		cmds = nil
 		c.RunCleanup([]CleanupTarget{byID[TargetAPTCache], byID[TargetPacmanCache]}, false)
 		if len(cmds) != 2 || cmds[0] != "sudo apt clean" || cmds[1] != "sudo pacman -Sc --noconfirm" {
 			t.Fatalf("unexpected cleanup cmds: %v", cmds)
+		}
+	})
+}
+
+func TestOrphanPackageCleanup(t *testing.T) {
+	mockLookPath := func(bins ...string) func(string) (string, error) {
+		set := make(map[string]bool, len(bins))
+		for _, b := range bins {
+			set[b] = true
+		}
+		return func(file string) (string, error) {
+			if set[file] {
+				return "/usr/bin/" + file, nil
+			}
+			return "", errors.New("not found")
+		}
+	}
+
+	t.Run("dnf orphan planning and execution", func(t *testing.T) {
+		var cmds []string
+		c := &Cleaner{
+			HomeDir:  t.TempDir(),
+			LookPath: mockLookPath("dnf", "rpm"),
+			Run: func(name string, args ...string) ([]byte, error) {
+				cmd := name + " " + strings.Join(args, " ")
+				cmds = append(cmds, cmd)
+				if cmd == "dnf autoremove --assumeno" {
+					return []byte("Transaction Summary\nRemove 3 Packages\n"), errors.New("exit 1")
+				}
+				return nil, nil
+			},
+		}
+
+		tgt, ok := c.planOrphanPackages()
+		if !ok || !tgt.Available || tgt.Label != "Unused / Orphan Packages (3 found)" {
+			t.Fatalf("unexpected dnf orphan target: ok=%v tgt=%+v", ok, tgt)
+		}
+
+		// Dry-run must not execute sudo dnf autoremove.
+		dryRes := c.RunCleanup([]CleanupTarget{tgt}, true)
+		if len(dryRes) != 1 || !dryRes[0].DryRun || dryRes[0].Err != nil {
+			t.Fatalf("unexpected dry-run result: %+v", dryRes)
+		}
+		if len(cmds) != 1 {
+			t.Fatalf("dry-run should not run removal command, got: %v", cmds)
+		}
+
+		res := c.RunCleanup([]CleanupTarget{tgt}, false)
+		if res[0].Err != nil {
+			t.Fatalf("unexpected err: %v", res[0].Err)
+		}
+		if cmds[len(cmds)-1] != "sudo dnf autoremove -y" {
+			t.Fatalf("expected sudo dnf autoremove -y, got %v", cmds)
+		}
+	})
+
+	t.Run("apt orphan planning and execution", func(t *testing.T) {
+		var cmds []string
+		c := &Cleaner{
+			HomeDir:  t.TempDir(),
+			LookPath: mockLookPath("apt", "dpkg-query"),
+			Run: func(name string, args ...string) ([]byte, error) {
+				cmd := name + " " + strings.Join(args, " ")
+				cmds = append(cmds, cmd)
+				if cmd == "apt-get -s autoremove" {
+					return []byte("0 upgraded, 0 newly installed, 2 to remove and 0 not upgraded.\nRemv libfoo\nRemv libbar\n"), nil
+				}
+				return nil, nil
+			},
+		}
+
+		tgt, ok := c.planOrphanPackages()
+		if !ok || !tgt.Available || tgt.Label != "Unused / Orphan Packages (2 found)" {
+			t.Fatalf("unexpected apt orphan target: ok=%v tgt=%+v", ok, tgt)
+		}
+
+		res := c.RunCleanup([]CleanupTarget{tgt}, false)
+		if res[0].Err != nil {
+			t.Fatalf("unexpected err: %v", res[0].Err)
+		}
+		if cmds[len(cmds)-1] != "sudo apt autoremove -y" {
+			t.Fatalf("expected sudo apt autoremove -y, got %v", cmds)
+		}
+	})
+
+	t.Run("pacman orphan planning, execution, and empty no-op", func(t *testing.T) {
+		var cmds []string
+		orphanOut := "libfoo\nlibbar\n"
+		c := &Cleaner{
+			HomeDir:  t.TempDir(),
+			LookPath: mockLookPath("pacman"),
+			Run: func(name string, args ...string) ([]byte, error) {
+				cmd := name + " " + strings.Join(args, " ")
+				cmds = append(cmds, cmd)
+				if cmd == "pacman -Qdtq" {
+					if orphanOut == "" {
+						return nil, errors.New("exit 1")
+					}
+					return []byte(orphanOut), nil
+				}
+				return nil, nil
+			},
+		}
+
+		tgt, ok := c.planOrphanPackages()
+		if !ok || !tgt.Available || tgt.Label != "Unused / Orphan Packages (2 found)" {
+			t.Fatalf("unexpected pacman orphan target: ok=%v tgt=%+v", ok, tgt)
+		}
+
+		res := c.RunCleanup([]CleanupTarget{tgt}, false)
+		if res[0].Err != nil {
+			t.Fatalf("unexpected err: %v", res[0].Err)
+		}
+		if cmds[len(cmds)-1] != "sudo pacman -Rns --noconfirm libfoo libbar" {
+			t.Fatalf("unexpected pacman remove cmd: %v", cmds)
+		}
+
+		// Empty pacman -Qdtq must skip cleanly and never invoke pacman -Rns.
+		orphanOut = ""
+		cmds = nil
+		res = c.RunCleanup([]CleanupTarget{tgt}, false)
+		if !res[0].Skipped || res[0].Err != nil {
+			t.Fatalf("expected skipped no-op for empty orphans, got %+v", res[0])
+		}
+		if len(cmds) != 1 || cmds[0] != "pacman -Qdtq" {
+			t.Fatalf("must not invoke pacman -Rns when no orphans exist, got %v", cmds)
 		}
 	})
 }
