@@ -26,7 +26,7 @@ type Discoverer struct {
 	LocalPrefixes []string
 }
 
-// NewDiscoverer returns a Discoverer configured with standard Fedora paths
+// NewDiscoverer returns a Discoverer configured with standard Linux paths
 // and the default os/exec command runner.
 func NewDiscoverer() *Discoverer {
 	home, _ := os.UserHomeDir()
@@ -52,7 +52,7 @@ func NewDiscoverer() *Discoverer {
 	}
 }
 
-// Discover scans all configured sources using default Fedora settings.
+// Discover scans all configured sources using default settings.
 func Discover() ([]App, []Warning, error) {
 	return NewDiscoverer().Discover()
 }
@@ -61,9 +61,9 @@ func defaultRunner(name string, args ...string) ([]byte, error) {
 	return exec.Command(name, args...).Output()
 }
 
-// Discover scans Flatpak, RPM desktop apps, AppImages, and standalone local
-// desktop apps, returning a deduplicated list sorted case-insensitively by Name
-// alongside any warnings.
+// Discover scans Flatpak, native package managers (RPM, DEB, Pacman), AppImages,
+// and standalone local desktop apps, returning a deduplicated list sorted
+// case-insensitively by Name alongside any warnings.
 func (d *Discoverer) Discover() ([]App, []Warning, error) {
 	run := d.Run
 	if run == nil {
@@ -82,15 +82,34 @@ func (d *Discoverer) Discover() ([]App, []Warning, error) {
 	desktopEntries, desktopWarnings := scanAllDesktopEntries(d.DesktopDirs)
 	warnings = append(warnings, desktopWarnings...)
 
-	rpmApps, matchedDesktops, rpmWarnings := discoverRPMFromEntries(run, desktopEntries)
+	allMatchedDesktops := make(map[string]struct{})
+
+	rpmApps, rpmMatched, rpmWarnings := discoverRPMFromEntries(run, desktopEntries)
 	all = append(all, rpmApps...)
+	for k := range rpmMatched {
+		allMatchedDesktops[k] = struct{}{}
+	}
 	warnings = append(warnings, rpmWarnings...)
+
+	debApps, debMatched, debWarnings := discoverDEBFromEntries(run, desktopEntries)
+	all = append(all, debApps...)
+	for k := range debMatched {
+		allMatchedDesktops[k] = struct{}{}
+	}
+	warnings = append(warnings, debWarnings...)
+
+	pacmanApps, pacmanMatched, pacmanWarnings := discoverPacmanFromEntries(run, desktopEntries)
+	all = append(all, pacmanApps...)
+	for k := range pacmanMatched {
+		allMatchedDesktops[k] = struct{}{}
+	}
+	warnings = append(warnings, pacmanWarnings...)
 
 	appImages, appImageWarnings := discoverAppImages(d.AppImageDirs)
 	all = append(all, appImages...)
 	warnings = append(warnings, appImageWarnings...)
 
-	localApps := discoverLocalDesktopApps(desktopEntries, matchedDesktops, all, d.effectiveLocalPrefixes(), d.HomeDir)
+	localApps := discoverLocalDesktopApps(desktopEntries, allMatchedDesktops, all, d.effectiveLocalPrefixes(), d.HomeDir)
 	all = append(all, localApps...)
 
 	result := deduplicateAndSort(all)
@@ -209,10 +228,7 @@ func discoverRPMFromEntries(run CommandRunner, entries []desktopEntry) ([]App, m
 	out, err := run("rpm", "-qa", "--queryformat", "%{NAME}\t%{SIZE}\n")
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
-			return nil, matched, []Warning{{
-				Source:  SourceRPM,
-				Message: "rpm not found; skipping RPM apps",
-			}}
+			return nil, matched, nil
 		}
 		return nil, matched, []Warning{{
 			Source:  SourceRPM,
@@ -222,18 +238,130 @@ func discoverRPMFromEntries(run CommandRunner, entries []desktopEntry) ([]App, m
 	}
 
 	rpmPackages := parseRPMOutput(string(out))
-	apps, matched := matchDesktopToRPMWithSet(entries, rpmPackages)
+	apps, matched := matchDesktopToSourceWithSet(entries, rpmPackages, SourceRPM)
 	return apps, matched, nil
 }
 
-func matchDesktopToRPMWithSet(entries []desktopEntry, rpmPkgs map[string]rpmInfo) ([]App, map[string]struct{}) {
+func discoverDEBFromEntries(run CommandRunner, entries []desktopEntry) ([]App, map[string]struct{}, []Warning) {
+	matched := make(map[string]struct{})
+	if len(entries) == 0 {
+		return nil, matched, nil
+	}
+
+	out, err := run("dpkg-query", "-W", "-f=${Package}\t${Installed-Size}\n")
+	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil, matched, nil
+		}
+		return nil, matched, []Warning{{
+			Source:  SourceDEB,
+			Message: "failed to query DEB packages",
+			Err:     err,
+		}}
+	}
+
+	debPackages := parseDEBOutput(string(out))
+	apps, matched := matchDesktopToSourceWithSet(entries, debPackages, SourceDEB)
+	return apps, matched, nil
+}
+
+func parseDEBOutput(output string) map[string]rpmInfo {
+	pkgs := make(map[string]rpmInfo)
+	scanner := bufio.NewScanner(strings.NewReader(output))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		name, sizeStr, ok := strings.Cut(line, "\t")
+		if !ok {
+			continue
+		}
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		// dpkg Installed-Size is reported in KiB.
+		sizeKiB, _ := strconv.ParseInt(strings.TrimSpace(sizeStr), 10, 64)
+		pkgs[strings.ToLower(name)] = rpmInfo{
+			name: name,
+			size: sizeKiB * 1024,
+		}
+	}
+	return pkgs
+}
+
+func discoverPacmanFromEntries(run CommandRunner, entries []desktopEntry) ([]App, map[string]struct{}, []Warning) {
+	matched := make(map[string]struct{})
+	if len(entries) == 0 {
+		return nil, matched, nil
+	}
+
+	out, err := run("pacman", "-Qi")
+	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil, matched, nil
+		}
+		return nil, matched, []Warning{{
+			Source:  SourcePacman,
+			Message: "failed to query Pacman packages",
+			Err:     err,
+		}}
+	}
+
+	pacmanPackages := parsePacmanOutput(string(out))
+	apps, matched := matchDesktopToSourceWithSet(entries, pacmanPackages, SourcePacman)
+	return apps, matched, nil
+}
+
+func parsePacmanOutput(output string) map[string]rpmInfo {
+	pkgs := make(map[string]rpmInfo)
+	var curName string
+	var curSize int64
+
+	flush := func() {
+		if curName != "" {
+			pkgs[strings.ToLower(curName)] = rpmInfo{
+				name: curName,
+				size: curSize,
+			}
+		}
+		curName = ""
+		curSize = 0
+	}
+
+	scanner := bufio.NewScanner(strings.NewReader(output))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			flush()
+			continue
+		}
+		key, val, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
+		switch key {
+		case "Name":
+			curName = val
+		case "Installed Size":
+			curSize = parseHumanSize(val)
+		}
+	}
+	flush()
+	return pkgs
+}
+
+func matchDesktopToSourceWithSet(entries []desktopEntry, pkgs map[string]rpmInfo, source Source) ([]App, map[string]struct{}) {
 	matched := make(map[string]struct{})
 	var apps []App
 	for _, entry := range entries {
 		if entry.IsFlatpak {
 			continue
 		}
-		info, ok := findMatchingRPM(entry, rpmPkgs)
+		info, ok := findMatchingRPM(entry, pkgs)
 		if !ok {
 			continue
 		}
@@ -243,7 +371,7 @@ func matchDesktopToRPMWithSet(entries []desktopEntry, rpmPkgs map[string]rpmInfo
 		apps = append(apps, App{
 			ID:          info.name,
 			Name:        entry.Name,
-			Source:      SourceRPM,
+			Source:      source,
 			SizeBytes:   info.size,
 			ExecPath:    entry.ExecPath,
 			DesktopFile: entry.DesktopFile,

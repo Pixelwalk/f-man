@@ -170,6 +170,9 @@ func DetectKind(fileName string) (Kind, bool) {
 	switch {
 	case strings.HasSuffix(lower, ".appimage"):
 		return KindAppImage, true
+	case strings.HasSuffix(lower, ".pkg.tar.zst"),
+		strings.HasSuffix(lower, ".pkg.tar.xz"):
+		return KindPacman, true
 	case strings.HasSuffix(lower, ".tar.gz"),
 		strings.HasSuffix(lower, ".tgz"),
 		strings.HasSuffix(lower, ".tar.xz"),
@@ -178,6 +181,8 @@ func DetectKind(fileName string) (Kind, bool) {
 		return KindArchive, true
 	case strings.HasSuffix(lower, ".rpm"):
 		return KindRPM, true
+	case strings.HasSuffix(lower, ".deb"):
+		return KindDEB, true
 	case strings.HasSuffix(lower, ".flatpak"),
 		strings.HasSuffix(lower, ".flatpakref"):
 		return KindFlatpak, true
@@ -189,7 +194,7 @@ func DetectKind(fileName string) (Kind, bool) {
 // FormatExt returns a short lowercase badge label for a candidate path.
 func FormatExt(path string) string {
 	lower := strings.ToLower(filepath.Base(path))
-	for _, ext := range []string{".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".zip", ".appimage", ".rpm", ".flatpakref", ".flatpak"} {
+	for _, ext := range []string{".pkg.tar.zst", ".pkg.tar.xz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".zip", ".appimage", ".rpm", ".deb", ".flatpakref", ".flatpak"} {
 		if strings.HasSuffix(lower, ext) {
 			return strings.TrimPrefix(ext, ".")
 		}
@@ -220,7 +225,7 @@ func Slugify(name string) string {
 
 func cleanDisplayName(fileName string) string {
 	lower := strings.ToLower(fileName)
-	for _, ext := range []string{".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".zip", ".appimage", ".rpm", ".flatpakref", ".flatpak"} {
+	for _, ext := range []string{".pkg.tar.zst", ".pkg.tar.xz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".zip", ".appimage", ".rpm", ".deb", ".flatpakref", ".flatpak"} {
 		if strings.HasSuffix(lower, ext) {
 			return fileName[:len(fileName)-len(ext)]
 		}
@@ -254,6 +259,10 @@ func (inst *Installer) Install(c Candidate, opts InstallOptions) InstallResult {
 		return inst.installArchive(c, slug, opts, res)
 	case KindRPM:
 		return inst.installRPM(c, opts, res)
+	case KindDEB:
+		return inst.installDEB(c, opts, res)
+	case KindPacman:
+		return inst.installPacman(c, opts, res)
 	case KindFlatpak:
 		return inst.installFlatpak(c, opts, res)
 	default:
@@ -443,6 +452,38 @@ func (inst *Installer) installRPM(c Candidate, opts InstallOptions, res InstallR
 	}
 	if _, err := inst.runner()("sudo", "dnf", "install", "-y", c.Path); err != nil {
 		res.Err = fmt.Errorf("dnf install failed: %w", err)
+	}
+	return res
+}
+
+func (inst *Installer) installDEB(c Candidate, opts InstallOptions, res InstallResult) InstallResult {
+	res.InstallDir = "system (apt)"
+	if opts.DryRun {
+		return res
+	}
+	if _, err := inst.lookPath("apt"); err == nil {
+		if _, err := inst.runner()("sudo", "apt", "install", "-y", c.Path); err != nil {
+			res.Err = fmt.Errorf("apt install failed: %w", err)
+		}
+		return res
+	}
+	if _, err := inst.lookPath("dpkg"); err == nil {
+		if _, err := inst.runner()("sudo", "dpkg", "-i", c.Path); err != nil {
+			res.Err = fmt.Errorf("dpkg install failed (run 'sudo apt-get install -f' if dependencies are missing): %w", err)
+		}
+		return res
+	}
+	res.Err = errors.New("neither apt nor dpkg found on PATH")
+	return res
+}
+
+func (inst *Installer) installPacman(c Candidate, opts InstallOptions, res InstallResult) InstallResult {
+	res.InstallDir = "system (pacman)"
+	if opts.DryRun {
+		return res
+	}
+	if _, err := inst.runner()("sudo", "pacman", "-U", "--noconfirm", c.Path); err != nil {
+		res.Err = fmt.Errorf("pacman install failed: %w", err)
 	}
 	return res
 }

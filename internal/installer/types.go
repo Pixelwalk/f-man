@@ -10,6 +10,8 @@ const (
 	KindAppImage Kind = "appimage"
 	KindArchive  Kind = "archive"
 	KindRPM      Kind = "rpm"
+	KindDEB      Kind = "deb"
+	KindPacman   Kind = "pacman"
 	KindFlatpak  Kind = "flatpak"
 )
 

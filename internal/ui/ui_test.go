@@ -308,3 +308,26 @@ func TestRenderSourceBadgeLocal(t *testing.T) {
 		t.Errorf("renderSourceBadge(SourceLocal) = %q, want [local]", badge)
 	}
 }
+
+func TestMultiDistroBadgesAndNeutralText(t *testing.T) {
+	if got := renderSourceBadge(apps.SourceDEB); !strings.Contains(got, "[deb]") {
+		t.Errorf("expected [deb] badge, got %q", got)
+	}
+	if got := renderSourceBadge(apps.SourcePacman); !strings.Contains(got, "[pacman]") {
+		t.Errorf("expected [pacman] badge, got %q", got)
+	}
+	if got := renderInstallBadge(installer.Candidate{Path: "/tmp/app.deb", Kind: installer.KindDEB}); !strings.Contains(got, "deb") {
+		t.Errorf("expected deb installer badge, got %q", got)
+	}
+	if got := renderInstallBadge(installer.Candidate{Path: "/tmp/app.pkg.tar.zst", Kind: installer.KindPacman}); !strings.Contains(got, "pkg.tar.zst") {
+		t.Errorf("expected pkg.tar.zst installer badge, got %q", got)
+	}
+
+	u := &UI{DryRun: false}
+	for _, mode := range []string{"menu", "uninstall", "clean", "install"} {
+		m := newModel(u, mode)
+		if strings.Contains(strings.ToLower(m.View()), "fedora") {
+			t.Errorf("mode=%s view should be distro-neutral, got: %q", mode, m.View())
+		}
+	}
+}

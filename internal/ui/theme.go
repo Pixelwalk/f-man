@@ -177,6 +177,10 @@ func renderSourceBadge(src apps.Source) string {
 		return styleBadgeFlatpak.Render("[flatpak] ")
 	case apps.SourceRPM:
 		return styleBadgeRPM.Render("[rpm]     ")
+	case apps.SourceDEB:
+		return styleBadgeRPM.Render("[deb]     ")
+	case apps.SourcePacman:
+		return styleBadgeRPM.Render("[pacman]  ")
 	case apps.SourceAppImage:
 		return styleBadgeAppImage.Render("[appimage]")
 	case apps.SourceLocal:
@@ -195,7 +199,7 @@ func renderInstallBadge(c installer.Candidate) string {
 	switch c.Kind {
 	case installer.KindFlatpak:
 		return styleBadgeFlatpak.Render(label)
-	case installer.KindRPM:
+	case installer.KindRPM, installer.KindDEB, installer.KindPacman:
 		return styleBadgeRPM.Render(label)
 	case installer.KindAppImage:
 		return styleBadgeAppImage.Render(label)

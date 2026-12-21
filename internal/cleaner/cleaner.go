@@ -14,6 +14,8 @@ import (
 
 const (
 	TargetDNFCache      = "dnf-cache"
+	TargetAPTCache      = "apt-cache"
+	TargetPacmanCache   = "pacman-cache"
 	TargetFlatpakUnused = "flatpak-unused"
 	TargetThumbnails    = "thumbnails"
 	TargetTrash         = "trash"
@@ -52,24 +54,28 @@ type ActionResult struct {
 
 // Cleaner executes app uninstalls and system cleanup operations.
 type Cleaner struct {
-	Run          CommandRunner
-	LookPath     func(file string) (string, error)
-	HomeDir      string
-	TempDirs     []string
-	DNFCacheDirs []string
-	DryRun       bool
+	Run             CommandRunner
+	LookPath        func(file string) (string, error)
+	HomeDir         string
+	TempDirs        []string
+	DNFCacheDirs    []string
+	APTCacheDirs    []string
+	PacmanCacheDirs []string
+	DryRun          bool
 }
 
-// NewCleaner returns a Cleaner configured with standard Fedora defaults.
+// NewCleaner returns a Cleaner configured with standard Linux defaults.
 func NewCleaner(dryRun bool) *Cleaner {
 	home, _ := os.UserHomeDir()
 	return &Cleaner{
-		Run:          defaultRunner,
-		LookPath:     exec.LookPath,
-		HomeDir:      home,
-		TempDirs:     []string{"/tmp"},
-		DNFCacheDirs: []string{"/var/cache/dnf", "/var/cache/libdnf5"},
-		DryRun:       dryRun,
+		Run:             defaultRunner,
+		LookPath:        exec.LookPath,
+		HomeDir:         home,
+		TempDirs:        []string{"/tmp"},
+		DNFCacheDirs:    []string{"/var/cache/dnf", "/var/cache/libdnf5"},
+		APTCacheDirs:    []string{"/var/cache/apt/archives"},
+		PacmanCacheDirs: []string{"/var/cache/pacman/pkg"},
+		DryRun:          dryRun,
 	}
 }
 
@@ -138,6 +144,26 @@ func (c *Cleaner) UninstallApp(opts UninstallOptions) ActionResult {
 		if !dryRun {
 			if _, err := c.runner()("sudo", args...); err != nil {
 				res.Err = fmt.Errorf("dnf remove failed: %w", err)
+				return res
+			}
+			res.FreedBytes += opts.App.SizeBytes
+		}
+
+	case apps.SourceDEB:
+		args := []string{"apt", "remove", "-y", opts.App.ID}
+		if !dryRun {
+			if _, err := c.runner()("sudo", args...); err != nil {
+				res.Err = fmt.Errorf("apt remove failed: %w", err)
+				return res
+			}
+			res.FreedBytes += opts.App.SizeBytes
+		}
+
+	case apps.SourcePacman:
+		args := []string{"pacman", "-Rns", "--noconfirm", opts.App.ID}
+		if !dryRun {
+			if _, err := c.runner()("sudo", args...); err != nil {
+				res.Err = fmt.Errorf("pacman remove failed: %w", err)
 				return res
 			}
 			res.FreedBytes += opts.App.SizeBytes
@@ -217,30 +243,45 @@ func (c *Cleaner) UninstallApp(opts UninstallOptions) ActionResult {
 }
 
 // PlanCleanup returns metadata and estimated reclaimable bytes for supported
-// Fedora system cleanup targets.
+// Linux system cleanup targets.
 func (c *Cleaner) PlanCleanup() ([]CleanupTarget, []apps.Warning) {
 	var (
 		targets  []CleanupTarget
 		warnings []apps.Warning
 	)
 
-	// 1. DNF cache
-	dnfTarget := CleanupTarget{
-		ID:    TargetDNFCache,
-		Label: "DNF Package Cache",
-		Kind:  "cache",
+	// 1. Native package manager cache(s)
+	_, dnfErr := c.lookPath("dnf")
+	_, aptErr := c.lookPath("apt")
+	if aptErr != nil {
+		_, aptErr = c.lookPath("apt-get")
 	}
-	if _, err := c.lookPath("dnf"); err == nil {
-		dnfTarget.Available = true
+	_, pacErr := c.lookPath("pacman")
+
+	addedPM := false
+	if dnfErr == nil {
+		addedPM = true
+		tgt, war := c.cacheDirTarget(TargetDNFCache, "DNF Package Cache", c.dnfCacheDirs(), apps.SourceRPM, true)
+		targets = append(targets, tgt)
+		warnings = append(warnings, war...)
 	}
-	for _, dir := range c.dnfCacheDirs() {
-		if _, err := os.Stat(dir); err == nil {
-			sz, war := calcPathSize(dir, apps.SourceRPM)
-			dnfTarget.EstimatedBytes += sz
-			warnings = append(warnings, war...)
-		}
+	if aptErr == nil {
+		addedPM = true
+		tgt, war := c.cacheDirTarget(TargetAPTCache, "APT Package Cache", c.aptCacheDirs(), apps.SourceDEB, true)
+		targets = append(targets, tgt)
+		warnings = append(warnings, war...)
 	}
-	targets = append(targets, dnfTarget)
+	if pacErr == nil {
+		addedPM = true
+		tgt, war := c.cacheDirTarget(TargetPacmanCache, "Pacman Package Cache", c.pacmanCacheDirs(), apps.SourcePacman, true)
+		targets = append(targets, tgt)
+		warnings = append(warnings, war...)
+	}
+	if !addedPM {
+		tgt, war := c.cacheDirTarget(TargetDNFCache, "Package Manager Cache", c.dnfCacheDirs(), "", false)
+		targets = append(targets, tgt)
+		warnings = append(warnings, war...)
+	}
 
 	// 2. Unused Flatpak runtimes
 	fpTarget := CleanupTarget{
@@ -341,6 +382,26 @@ func (c *Cleaner) runSingleCleanup(target CleanupTarget, dryRun bool) ActionResu
 		}
 		res.FreedBytes = target.EstimatedBytes
 
+	case TargetAPTCache:
+		if dryRun {
+			return res
+		}
+		if _, err := c.runner()("sudo", "apt", "clean"); err != nil {
+			res.Err = fmt.Errorf("apt clean failed: %w", err)
+			return res
+		}
+		res.FreedBytes = target.EstimatedBytes
+
+	case TargetPacmanCache:
+		if dryRun {
+			return res
+		}
+		if _, err := c.runner()("sudo", "pacman", "-Sc", "--noconfirm"); err != nil {
+			res.Err = fmt.Errorf("pacman -Sc failed: %w", err)
+			return res
+		}
+		res.FreedBytes = target.EstimatedBytes
+
 	case TargetFlatpakUnused:
 		if dryRun {
 			return res
@@ -404,11 +465,43 @@ func (c *Cleaner) runSingleCleanup(target CleanupTarget, dryRun bool) ActionResu
 	return res
 }
 
+func (c *Cleaner) cacheDirTarget(id, label string, dirs []string, source apps.Source, available bool) (CleanupTarget, []apps.Warning) {
+	tgt := CleanupTarget{
+		ID:        id,
+		Label:     label,
+		Kind:      "cache",
+		Available: available,
+	}
+	var warnings []apps.Warning
+	for _, dir := range dirs {
+		if _, err := os.Stat(dir); err == nil {
+			sz, war := calcPathSize(dir, source)
+			tgt.EstimatedBytes += sz
+			warnings = append(warnings, war...)
+		}
+	}
+	return tgt, warnings
+}
+
 func (c *Cleaner) dnfCacheDirs() []string {
 	if len(c.DNFCacheDirs) > 0 {
 		return c.DNFCacheDirs
 	}
 	return []string{"/var/cache/dnf", "/var/cache/libdnf5"}
+}
+
+func (c *Cleaner) aptCacheDirs() []string {
+	if len(c.APTCacheDirs) > 0 {
+		return c.APTCacheDirs
+	}
+	return []string{"/var/cache/apt/archives"}
+}
+
+func (c *Cleaner) pacmanCacheDirs() []string {
+	if len(c.PacmanCacheDirs) > 0 {
+		return c.PacmanCacheDirs
+	}
+	return []string{"/var/cache/pacman/pkg"}
 }
 
 func (c *Cleaner) protectedPaths() map[string]struct{} {

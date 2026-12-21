@@ -218,6 +218,9 @@ Exec=flatpak run com.spotify.Client
 			case "rpm -qa --queryformat %{NAME}\t%{SIZE}\n":
 				return []byte("glibc\t10000000\nfirefox\t250000000\nspotify\t500\n"), nil
 			default:
+				if name == "dpkg-query" || name == "pacman" {
+					return nil, exec.ErrNotFound
+				}
 				return nil, errors.New("unexpected command: " + joined)
 			}
 		},
@@ -400,4 +403,64 @@ func TestDiscoverLocalDesktopApps(t *testing.T) {
 	if got[3].Source != SourceLocal || got[3].SizeBytes != 150 || got[3].DesktopFile != optDesktop {
 		t.Errorf("unexpected MyOpt: %+v", got[3])
 	}
+}
+
+func TestDiscoverDEBAndPacman(t *testing.T) {
+	deskDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(deskDir, "vlc.desktop"), []byte("[Desktop Entry]\nType=Application\nName=VLC\nExec=/usr/bin/vlc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deskDir, "alacritty.desktop"), []byte("[Desktop Entry]\nType=Application\nName=Alacritty\nExec=/usr/bin/alacritty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("dpkg-query KiB conversion", func(t *testing.T) {
+		d := &Discoverer{
+			DesktopDirs: []string{deskDir},
+			Run: func(name string, args ...string) ([]byte, error) {
+				if name == "dpkg-query" {
+					return []byte("vlc\t100\n"), nil
+				}
+				return nil, exec.ErrNotFound
+			},
+		}
+		got, warns, err := d.Discover()
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		// Only flatpak warning is expected when flatpak is missing.
+		for _, w := range warns {
+			if w.Source == SourceDEB || w.Source == SourceRPM || w.Source == SourcePacman {
+				t.Errorf("unexpected native PM warning: %v", w)
+			}
+		}
+		if len(got) != 1 || got[0].Source != SourceDEB || got[0].ID != "vlc" || got[0].SizeBytes != 100*1024 {
+			t.Fatalf("unexpected DEB discovery result: %+v", got)
+		}
+	})
+
+	t.Run("pacman -Qi parsing", func(t *testing.T) {
+		d := &Discoverer{
+			DesktopDirs: []string{deskDir},
+			Run: func(name string, args ...string) ([]byte, error) {
+				if name == "pacman" {
+					return []byte("Name            : alacritty\nInstalled Size  : 4.50 MiB\n\n"), nil
+				}
+				return nil, exec.ErrNotFound
+			},
+		}
+		got, warns, err := d.Discover()
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		for _, w := range warns {
+			if w.Source == SourceDEB || w.Source == SourceRPM || w.Source == SourcePacman {
+				t.Errorf("unexpected native PM warning: %v", w)
+			}
+		}
+		wantSize := int64(4.5 * 1024 * 1024)
+		if len(got) != 1 || got[0].Source != SourcePacman || got[0].ID != "alacritty" || got[0].SizeBytes != wantSize {
+			t.Fatalf("unexpected Pacman discovery result: %+v (want size %d)", got, wantSize)
+		}
+	})
 }

@@ -8,11 +8,13 @@ type Source string
 const (
 	SourceFlatpak  Source = "flatpak"
 	SourceRPM      Source = "rpm"
+	SourceDEB      Source = "deb"
+	SourcePacman   Source = "pacman"
 	SourceAppImage Source = "appimage"
 	SourceLocal    Source = "local"
 )
 
-// App represents a discovered user-facing application on Fedora.
+// App represents a discovered user-facing application.
 type App struct {
 	ID          string
 	Name        string

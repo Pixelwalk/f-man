@@ -1,2 +1,2 @@
-// Package apps handles discovering installed Fedora applications.
+// Package apps handles discovering installed Linux applications.
 package apps

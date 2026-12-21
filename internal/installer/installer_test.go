@@ -344,4 +344,65 @@ func TestInstallAppImageAndDryRunAndPackages(t *testing.T) {
 			t.Errorf("cmd = %q, want %q", gotCmd, want)
 		}
 	})
+
+	t.Run("deb command construction with apt and dpkg fallback", func(t *testing.T) {
+		if kind, ok := DetectKind("code.deb"); !ok || kind != KindDEB {
+			t.Fatalf("DetectKind(code.deb) = (%v, %v), want (deb, true)", kind, ok)
+		}
+		var gotCmd string
+		inst := &Installer{
+			HomeDir:  home,
+			LookPath: func(file string) (string, error) { return "/usr/bin/" + file, nil },
+			Run: func(name string, args ...string) ([]byte, error) {
+				gotCmd = name + " " + strings.Join(args, " ")
+				return nil, nil
+			},
+		}
+		res := inst.Install(Candidate{Path: "/tmp/code.deb", Name: "code", Kind: KindDEB}, InstallOptions{})
+		if res.Err != nil {
+			t.Fatalf("unexpected err: %v", res.Err)
+		}
+		if want := "sudo apt install -y /tmp/code.deb"; gotCmd != want {
+			t.Errorf("cmd = %q, want %q", gotCmd, want)
+		}
+
+		// Fallback to dpkg when apt is missing.
+		inst.LookPath = func(file string) (string, error) {
+			if file == "dpkg" {
+				return "/usr/bin/dpkg", nil
+			}
+			return "", errors.New("not found")
+		}
+		res = inst.Install(Candidate{Path: "/tmp/code.deb", Name: "code", Kind: KindDEB}, InstallOptions{})
+		if res.Err != nil {
+			t.Fatalf("unexpected err: %v", res.Err)
+		}
+		if want := "sudo dpkg -i /tmp/code.deb"; gotCmd != want {
+			t.Errorf("cmd = %q, want %q", gotCmd, want)
+		}
+	})
+
+	t.Run("pacman pkg.tar.zst detection and command", func(t *testing.T) {
+		if kind, ok := DetectKind("app-1.0.pkg.tar.zst"); !ok || kind != KindPacman {
+			t.Fatalf("DetectKind(pkg.tar.zst) = (%v, %v), want (pacman, true)", kind, ok)
+		}
+		if ext := FormatExt("/tmp/app-1.0.pkg.tar.zst"); ext != "pkg.tar.zst" {
+			t.Fatalf("FormatExt = %q, want pkg.tar.zst", ext)
+		}
+		var gotCmd string
+		inst := &Installer{
+			HomeDir: home,
+			Run: func(name string, args ...string) ([]byte, error) {
+				gotCmd = name + " " + strings.Join(args, " ")
+				return nil, nil
+			},
+		}
+		res := inst.Install(Candidate{Path: "/tmp/app-1.0.pkg.tar.zst", Name: "app", Kind: KindPacman}, InstallOptions{})
+		if res.Err != nil {
+			t.Fatalf("unexpected err: %v", res.Err)
+		}
+		if want := "sudo pacman -U --noconfirm /tmp/app-1.0.pkg.tar.zst"; gotCmd != want {
+			t.Errorf("cmd = %q, want %q", gotCmd, want)
+		}
+	})
 }

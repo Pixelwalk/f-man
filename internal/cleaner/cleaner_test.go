@@ -380,3 +380,66 @@ func TestUninstallSourceLocal(t *testing.T) {
 		}
 	})
 }
+
+func TestMultiDistroUninstallAndCleanup(t *testing.T) {
+	t.Run("deb and pacman uninstall commands", func(t *testing.T) {
+		var cmds []string
+		c := &Cleaner{
+			HomeDir: t.TempDir(),
+			Run: func(name string, args ...string) ([]byte, error) {
+				cmds = append(cmds, name+" "+strings.Join(args, " "))
+				return nil, nil
+			},
+		}
+		if res := c.UninstallApp(UninstallOptions{App: apps.App{ID: "vlc", Source: apps.SourceDEB, SizeBytes: 100}}); res.Err != nil {
+			t.Fatalf("deb uninstall err: %v", res.Err)
+		}
+		if res := c.UninstallApp(UninstallOptions{App: apps.App{ID: "alacritty", Source: apps.SourcePacman, SizeBytes: 200}}); res.Err != nil {
+			t.Fatalf("pacman uninstall err: %v", res.Err)
+		}
+		if len(cmds) != 2 || cmds[0] != "sudo apt remove -y vlc" || cmds[1] != "sudo pacman -Rns --noconfirm alacritty" {
+			t.Fatalf("unexpected commands: %v", cmds)
+		}
+	})
+
+	t.Run("apt and pacman cache cleanup planning and execution", func(t *testing.T) {
+		aptCache := filepath.Join(t.TempDir(), "apt")
+		pacCache := filepath.Join(t.TempDir(), "pacman")
+		writeSizedFile(t, filepath.Join(aptCache, "pkg.deb"), 600)
+		writeSizedFile(t, filepath.Join(pacCache, "pkg.zst"), 900)
+
+		var cmds []string
+		c := &Cleaner{
+			HomeDir:         t.TempDir(),
+			APTCacheDirs:    []string{aptCache},
+			PacmanCacheDirs: []string{pacCache},
+			LookPath: func(file string) (string, error) {
+				if file == "apt" || file == "pacman" {
+					return "/usr/bin/" + file, nil
+				}
+				return "", errors.New("not found")
+			},
+			Run: func(name string, args ...string) ([]byte, error) {
+				cmds = append(cmds, name+" "+strings.Join(args, " "))
+				return nil, nil
+			},
+		}
+
+		targets, _ := c.PlanCleanup()
+		byID := make(map[string]CleanupTarget, len(targets))
+		for _, tgt := range targets {
+			byID[tgt.ID] = tgt
+		}
+		if byID[TargetAPTCache].EstimatedBytes != 600 || !byID[TargetAPTCache].Available {
+			t.Errorf("unexpected apt-cache target: %+v", byID[TargetAPTCache])
+		}
+		if byID[TargetPacmanCache].EstimatedBytes != 900 || !byID[TargetPacmanCache].Available {
+			t.Errorf("unexpected pacman-cache target: %+v", byID[TargetPacmanCache])
+		}
+
+		c.RunCleanup([]CleanupTarget{byID[TargetAPTCache], byID[TargetPacmanCache]}, false)
+		if len(cmds) != 2 || cmds[0] != "sudo apt clean" || cmds[1] != "sudo pacman -Sc --noconfirm" {
+			t.Fatalf("unexpected cleanup cmds: %v", cmds)
+		}
+	})
+}

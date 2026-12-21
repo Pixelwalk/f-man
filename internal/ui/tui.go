@@ -47,9 +47,9 @@ type menuOption struct {
 }
 
 var mainMenuOptions = []menuOption{
-	{label: "Uninstall an application", desc: "Discover Flatpak, RPM & AppImage apps + leftover files", key: "uninstall"},
-	{label: "Install local software", desc: "Scan ~/Downloads for AppImages, archives, RPMs & Flatpaks", key: "install"},
-	{label: "Clean system caches & junk", desc: "DNF cache, unused Flatpaks, thumbnails, trash, journal", key: "clean"},
+	{label: "Uninstall an application", desc: "Discover Flatpak, native, AppImage & local apps + leftover files", key: "uninstall"},
+	{label: "Install local software", desc: "Scan ~/Downloads for AppImages, archives & packages", key: "install"},
+	{label: "Clean system caches & junk", desc: "Package cache, unused Flatpaks, thumbnails, trash, journal", key: "clean"},
 	{label: "Quit", desc: "Exit f-man", key: "quit"},
 }
 
@@ -187,7 +187,7 @@ func newModel(u *UI, startMode string) *model {
 		m.scanLabel = "Scanning ~/Downloads for local packages & archives..."
 	case "uninstall":
 		m.screen = screenScanningApps
-		m.scanLabel = "Discovering installed Fedora apps..."
+		m.scanLabel = "Discovering installed apps..."
 	case "clean":
 		m.screen = screenScanningClean
 		m.scanLabel = "Inspecting system cleanup targets..."
@@ -469,7 +469,7 @@ func (m *model) updateMenu(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.filtering = false
 			m.screen = screenScanningApps
 			m.scanPercent = 0.05
-			m.scanLabel = "Discovering installed Fedora apps..."
+			m.scanLabel = "Discovering installed apps..."
 			return m, tea.Batch(m.spinner.Tick, tickProgress(), m.discoverAppsCmd())
 		case "clean":
 			m.screen = screenScanningClean
@@ -1132,7 +1132,7 @@ func (m *model) viewInstallList() string {
 	b.WriteString("\n")
 
 	if len(m.filteredCandidates) == 0 {
-		b.WriteString(styleMuted.Render("No supported installers (.AppImage, .tar.*, .zip, .rpm, .flatpak) found."))
+		b.WriteString(styleMuted.Render("No supported installers (.AppImage, .tar.*, .zip, .rpm, .deb, .pkg.tar.zst, .flatpak) found."))
 		return styleBox.Width(w).Render(b.String())
 	}
 
