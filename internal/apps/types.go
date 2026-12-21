@@ -9,6 +9,7 @@ const (
 	SourceFlatpak  Source = "flatpak"
 	SourceRPM      Source = "rpm"
 	SourceAppImage Source = "appimage"
+	SourceLocal    Source = "local"
 )
 
 // App represents a discovered user-facing application on Fedora.

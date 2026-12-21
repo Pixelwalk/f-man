@@ -179,6 +179,8 @@ func renderSourceBadge(src apps.Source) string {
 		return styleBadgeRPM.Render("[rpm]     ")
 	case apps.SourceAppImage:
 		return styleBadgeAppImage.Render("[appimage]")
+	case apps.SourceLocal:
+		return styleBadgeAppImage.Render("[local]   ")
 	default:
 		return styleMuted.Render(fmt.Sprintf("[%-8s]", src))
 	}

@@ -281,3 +281,123 @@ func TestDiscoverFlatpakMissingAndFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestDiscoverLocalDesktopApps(t *testing.T) {
+	home := t.TempDir()
+	optDir := filepath.Join(t.TempDir(), "opt")
+	userDesktop := filepath.Join(home, ".local", "share", "applications")
+	localBin := filepath.Join(home, ".local", "bin")
+	fmanAppDir := filepath.Join(home, ".local", "share", "f-man", "apps", "coolapp")
+	kiroDir := filepath.Join(home, "kiro")
+	optAppDir := filepath.Join(optDir, "myopt")
+
+	for _, dir := range []string{userDesktop, localBin, filepath.Join(fmanAppDir, "bin"), kiroDir, optAppDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Symlinked binary in ~/.local/bin -> ~/.local/share/f-man/apps/coolapp/bin/coolapp
+	realCool := filepath.Join(fmanAppDir, "bin", "coolapp")
+	if err := os.WriteFile(realCool, make([]byte, 300), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fmanAppDir, "extra.dat"), make([]byte, 200), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	coolLink := filepath.Join(localBin, "coolapp")
+	if err := os.Symlink(realCool, coolLink); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+	coolDesktop := filepath.Join(userDesktop, "coolapp.desktop")
+	if err := os.WriteFile(coolDesktop, []byte("[Desktop Entry]\nType=Application\nName=CoolApp\nExec="+coolLink+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Direct user home app dir (~/kiro/kiro)
+	kiroBin := filepath.Join(kiroDir, "kiro")
+	if err := os.WriteFile(kiroBin, make([]byte, 400), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	kiroDesktop := filepath.Join(userDesktop, "kiro.desktop")
+	if err := os.WriteFile(kiroDesktop, []byte("[Desktop Entry]\nType=Application\nName=Kiro\nExec="+kiroBin+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. /opt-style app dir
+	optBin := filepath.Join(optAppDir, "myopt")
+	if err := os.WriteFile(optBin, make([]byte, 150), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	optDesktop := filepath.Join(userDesktop, "myopt.desktop")
+	if err := os.WriteFile(optDesktop, []byte("[Desktop Entry]\nType=Application\nName=MyOpt\nExec="+optBin+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Missing Exec= target (must be skipped)
+	missingDesktop := filepath.Join(userDesktop, "ghost.desktop")
+	if err := os.WriteFile(missingDesktop, []byte("[Desktop Entry]\nType=Application\nName=Ghost\nExec="+filepath.Join(home, "nonexistent", "ghost")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Core system path outside local prefixes (must be skipped)
+	sysDesktop := filepath.Join(userDesktop, "sysbin.desktop")
+	if err := os.WriteFile(sysDesktop, []byte("[Desktop Entry]\nType=Application\nName=SysBin\nExec=/usr/bin/ls\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6. Already matched RPM entry (must not duplicate as local)
+	rpmDesktop := filepath.Join(userDesktop, "firefox.desktop")
+	if err := os.WriteFile(rpmDesktop, []byte("[Desktop Entry]\nType=Application\nName=Firefox\nExec="+filepath.Join(home, "firefox")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "firefox"), []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 7. Flatpak wrapper (must be skipped)
+	fpDesktop := filepath.Join(userDesktop, "org.example.FP.desktop")
+	if err := os.WriteFile(fpDesktop, []byte("[Desktop Entry]\nType=Application\nName=FP\nExec=/usr/bin/flatpak run org.example.FP\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d := &Discoverer{
+		HomeDir:       home,
+		DesktopDirs:   []string{userDesktop},
+		LocalPrefixes: []string{optDir, filepath.Join(home, ".local"), home},
+		Run: func(name string, args ...string) ([]byte, error) {
+			if name == "rpm" {
+				return []byte("firefox\t100000\n"), nil
+			}
+			return nil, exec.ErrNotFound
+		},
+	}
+
+	got, _, err := d.Discover()
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+
+	wantNames := []string{"CoolApp", "Firefox", "Kiro", "MyOpt"}
+	if len(got) != len(wantNames) {
+		t.Fatalf("got %d apps (%+v), want %v", len(got), got, wantNames)
+	}
+	for i, w := range wantNames {
+		if got[i].Name != w {
+			t.Errorf("got[%d].Name = %q, want %q", i, got[i].Name, w)
+		}
+	}
+
+	if got[0].Source != SourceLocal || got[0].SizeBytes != 500 || got[0].DesktopFile != coolDesktop || got[0].ExecPath != coolLink {
+		t.Errorf("unexpected CoolApp: %+v", got[0])
+	}
+	if got[1].Source != SourceRPM {
+		t.Errorf("expected Firefox as SourceRPM, got %+v", got[1])
+	}
+	if got[2].Source != SourceLocal || got[2].SizeBytes != 400 || got[2].DesktopFile != kiroDesktop {
+		t.Errorf("unexpected Kiro: %+v", got[2])
+	}
+	if got[3].Source != SourceLocal || got[3].SizeBytes != 150 || got[3].DesktopFile != optDesktop {
+		t.Errorf("unexpected MyOpt: %+v", got[3])
+	}
+}

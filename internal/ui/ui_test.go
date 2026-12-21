@@ -301,3 +301,10 @@ func TestModelCleanFlow(t *testing.T) {
 		t.Fatalf("unexpected clean result screen=%v view=%q", m.screen, m.View())
 	}
 }
+
+func TestRenderSourceBadgeLocal(t *testing.T) {
+	badge := renderSourceBadge(apps.SourceLocal)
+	if !strings.Contains(badge, "[local]") {
+		t.Errorf("renderSourceBadge(SourceLocal) = %q, want [local]", badge)
+	}
+}

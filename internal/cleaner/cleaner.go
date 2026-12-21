@@ -172,6 +172,12 @@ func (c *Cleaner) UninstallApp(opts UninstallOptions) ActionResult {
 			res.FreedBytes += size
 		}
 
+	case apps.SourceLocal:
+		if err := c.uninstallLocal(opts.App, dryRun, &res); err != nil {
+			res.Err = err
+			return res
+		}
+
 	default:
 		res.Err = fmt.Errorf("unsupported app source %q", opts.App.Source)
 		return res
@@ -407,8 +413,13 @@ func (c *Cleaner) dnfCacheDirs() []string {
 
 func (c *Cleaner) protectedPaths() map[string]struct{} {
 	protected := map[string]struct{}{
-		"/":    {},
-		"/tmp": {},
+		"/":                {},
+		"/tmp":             {},
+		"/opt":             {},
+		"/usr":             {},
+		"/usr/local":       {},
+		"/usr/local/bin":   {},
+		"/usr/local/share": {},
 	}
 	for _, td := range c.TempDirs {
 		if td != "" {
@@ -421,13 +432,166 @@ func (c *Cleaner) protectedPaths() map[string]struct{} {
 		protected[filepath.Dir(home)] = struct{}{}
 		protected[filepath.Join(home, ".config")] = struct{}{}
 		protected[filepath.Join(home, ".local")] = struct{}{}
+		protected[filepath.Join(home, ".local", "bin")] = struct{}{}
 		protected[filepath.Join(home, ".local", "share")] = struct{}{}
+		protected[filepath.Join(home, ".local", "share", "applications")] = struct{}{}
+		protected[filepath.Join(home, ".local", "share", "f-man")] = struct{}{}
+		protected[filepath.Join(home, ".local", "share", "f-man", "apps")] = struct{}{}
 		protected[filepath.Join(home, ".cache")] = struct{}{}
 		protected[filepath.Join(home, ".local", "state")] = struct{}{}
 		protected[filepath.Join(home, ".var")] = struct{}{}
 		protected[filepath.Join(home, ".var", "app")] = struct{}{}
 	}
 	return protected
+}
+
+func (c *Cleaner) uninstallLocal(app apps.App, dryRun bool, res *ActionResult) error {
+	protected := c.protectedPaths()
+
+	// 1. Remove .desktop file if present and not protected.
+	if app.DesktopFile != "" {
+		cleanedDesktop, err := validateResiduePath(app.DesktopFile, protected)
+		if err != nil {
+			res.Warnings = append(res.Warnings, apps.Warning{
+				Source:  apps.SourceLocal,
+				Message: fmt.Sprintf("skipped desktop file %q", app.DesktopFile),
+				Err:     err,
+			})
+		} else if !dryRun {
+			sz, war := calcPathSize(cleanedDesktop, apps.SourceLocal)
+			res.Warnings = append(res.Warnings, war...)
+			if err := os.Remove(cleanedDesktop); err != nil && !errors.Is(err, os.ErrNotExist) {
+				if errors.Is(err, os.ErrPermission) {
+					if _, sudoErr := c.runner()("sudo", "rm", "-f", cleanedDesktop); sudoErr != nil {
+						return fmt.Errorf("remove desktop file %s: %w", cleanedDesktop, sudoErr)
+					}
+					res.FreedBytes += sz
+				} else {
+					return fmt.Errorf("remove desktop file %s: %w", cleanedDesktop, err)
+				}
+			} else if err == nil {
+				res.FreedBytes += sz
+			}
+		}
+	}
+
+	// 2. Resolve ExecPath and any symlink target to identify the app dir.
+	if app.ExecPath == "" {
+		return nil
+	}
+	execClean := filepath.Clean(app.ExecPath)
+	resolvedExec := execClean
+	var execIsSymlink bool
+	if info, err := os.Lstat(execClean); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			execIsSymlink = true
+			if r, err := filepath.EvalSymlinks(execClean); err == nil {
+				resolvedExec = filepath.Clean(r)
+			}
+		}
+	}
+
+	appDir := inferLocalAppDir(resolvedExec, c.HomeDir)
+	if appDir != "" {
+		if _, blocked := protected[filepath.Clean(appDir)]; blocked {
+			res.Warnings = append(res.Warnings, apps.Warning{
+				Source:  apps.SourceLocal,
+				Message: fmt.Sprintf("refusing to remove protected app directory %q", appDir),
+			})
+			appDir = ""
+		}
+	}
+
+	// 3. Remove ~/.local/bin symlink pointing into the app directory.
+	if execIsSymlink && c.HomeDir != "" {
+		localBin := filepath.Join(filepath.Clean(c.HomeDir), ".local", "bin")
+		if strings.HasPrefix(execClean, localBin+string(filepath.Separator)) {
+			if !dryRun {
+				if err := os.Remove(execClean); err != nil && !errors.Is(err, os.ErrNotExist) {
+					res.Warnings = append(res.Warnings, apps.Warning{
+						Source:  apps.SourceLocal,
+						Message: fmt.Sprintf("could not remove symlink %s", execClean),
+						Err:     err,
+					})
+				}
+			}
+		}
+	}
+
+	// 4. Remove the dedicated per-app directory if found.
+	if appDir != "" {
+		cleanedDir := filepath.Clean(appDir)
+		if info, err := os.Lstat(cleanedDir); err == nil && info.IsDir() {
+			if !dryRun {
+				sz, war := calcPathSize(cleanedDir, apps.SourceLocal)
+				res.Warnings = append(res.Warnings, war...)
+				if err := os.RemoveAll(cleanedDir); err != nil {
+					if errors.Is(err, os.ErrPermission) || strings.HasPrefix(cleanedDir, "/opt"+string(filepath.Separator)) {
+						if _, sudoErr := c.runner()("sudo", "rm", "-rf", cleanedDir); sudoErr != nil {
+							return fmt.Errorf("remove app dir %s: %w", cleanedDir, sudoErr)
+						}
+						res.FreedBytes += sz
+					} else {
+						return fmt.Errorf("remove app dir %s: %w", cleanedDir, err)
+					}
+				} else {
+					res.FreedBytes += sz
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+func inferLocalAppDir(resolvedExec, home string) string {
+	clean := filepath.Clean(resolvedExec)
+	if home != "" {
+		cleanHome := filepath.Clean(home)
+		// ~/.local/share/f-man/apps/<slug>/...
+		fmanApps := filepath.Join(cleanHome, ".local", "share", "f-man", "apps")
+		if sub, ok := firstSubDir(clean, fmanApps); ok {
+			return sub
+		}
+		// Never treat ~/.local/bin, ~/Applications, or ~/Downloads directly as app dirs.
+		for _, skip := range []string{
+			filepath.Join(cleanHome, ".local", "bin"),
+			filepath.Join(cleanHome, "Applications"),
+			filepath.Join(cleanHome, "Downloads"),
+		} {
+			if strings.HasPrefix(clean, skip+string(filepath.Separator)) {
+				return ""
+			}
+		}
+		// Direct non-hidden per-app folder under home (e.g. ~/kiro/kiro).
+		rel, err := filepath.Rel(cleanHome, clean)
+		if err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			parts := strings.Split(rel, string(filepath.Separator))
+			if len(parts) >= 2 && !strings.HasPrefix(parts[0], ".") {
+				return filepath.Join(cleanHome, parts[0])
+			}
+		}
+	}
+
+	// /opt/<slug>/...
+	if sub, ok := firstSubDir(clean, "/opt"); ok {
+		return sub
+	}
+	return ""
+}
+
+func firstSubDir(path, root string) (string, bool) {
+	cleanRoot := filepath.Clean(root)
+	prefix := cleanRoot + string(filepath.Separator)
+	if !strings.HasPrefix(path, prefix) {
+		return "", false
+	}
+	rest := strings.TrimPrefix(path, prefix)
+	parts := strings.Split(rest, string(filepath.Separator))
+	if len(parts) < 2 || parts[0] == "" {
+		return "", false
+	}
+	return filepath.Join(cleanRoot, parts[0]), true
 }
 
 func validateResiduePath(raw string, protected map[string]struct{}) (string, error) {

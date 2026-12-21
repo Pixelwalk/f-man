@@ -294,3 +294,89 @@ func TestPlanCleanupAndPartialFailureIsolation(t *testing.T) {
 		t.Errorf("thumbnails base dir should be preserved: %v", err)
 	}
 }
+
+func TestUninstallSourceLocal(t *testing.T) {
+	home := t.TempDir()
+	appDir := filepath.Join(home, ".local", "share", "f-man", "apps", "coolapp")
+	binPath := filepath.Join(appDir, "bin", "coolapp")
+	localBin := filepath.Join(home, ".local", "bin")
+	symlinkPath := filepath.Join(localBin, "coolapp")
+	desktopPath := filepath.Join(home, ".local", "share", "applications", "coolapp.desktop")
+	cfgDir := filepath.Join(home, ".config", "coolapp")
+
+	writeSizedFile(t, binPath, 300)
+	writeSizedFile(t, desktopPath, 80)
+	writeSizedFile(t, filepath.Join(cfgDir, "settings.json"), 120)
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(binPath, symlinkPath); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+
+	app := apps.App{
+		ID:          "coolapp",
+		Name:        "CoolApp",
+		Source:      apps.SourceLocal,
+		ExecPath:    symlinkPath,
+		DesktopFile: desktopPath,
+	}
+
+	t.Run("dry-run does not mutate", func(t *testing.T) {
+		c := &Cleaner{HomeDir: home, DryRun: true}
+		res := c.UninstallApp(UninstallOptions{App: app, ResiduePaths: []string{cfgDir}, DryRun: true})
+		if res.Err != nil || !res.DryRun || res.FreedBytes != 0 {
+			t.Fatalf("unexpected dry-run result: %+v", res)
+		}
+		for _, p := range []string{desktopPath, symlinkPath, appDir, cfgDir} {
+			if _, err := os.Lstat(p); err != nil {
+				t.Errorf("expected %s to remain untouched in dry-run: %v", p, err)
+			}
+		}
+	})
+
+	t.Run("removes desktop file, symlink, app dir, and residue", func(t *testing.T) {
+		c := &Cleaner{HomeDir: home}
+		res := c.UninstallApp(UninstallOptions{App: app, ResiduePaths: []string{cfgDir}})
+		if res.Err != nil {
+			t.Fatalf("unexpected err: %v", res.Err)
+		}
+		if res.FreedBytes != 500 {
+			t.Errorf("FreedBytes = %d, want 500", res.FreedBytes)
+		}
+		for _, p := range []string{desktopPath, symlinkPath, appDir, cfgDir} {
+			if _, err := os.Lstat(p); !os.IsNotExist(err) {
+				t.Errorf("expected %s to be deleted, err=%v", p, err)
+			}
+		}
+	})
+
+	t.Run("protected base dirs are never removed", func(t *testing.T) {
+		c := &Cleaner{HomeDir: home}
+		res := c.UninstallApp(UninstallOptions{
+			App: apps.App{
+				ID:          "bad",
+				Name:        "Bad",
+				Source:      apps.SourceLocal,
+				DesktopFile: filepath.Join(home, ".local", "share", "applications"),
+				ExecPath:    filepath.Join(home, ".local", "bin"),
+			},
+			ResiduePaths: []string{
+				"/opt",
+				"/usr/local",
+				filepath.Join(home, ".local"),
+				filepath.Join(home, ".local", "share"),
+				filepath.Join(home, ".local", "bin"),
+			},
+		})
+		if res.Err != nil {
+			t.Fatalf("unexpected err: %v", res.Err)
+		}
+		if len(res.Warnings) == 0 {
+			t.Error("expected warnings for protected paths")
+		}
+		if _, err := os.Stat(localBin); err != nil {
+			t.Errorf("protected ~/.local/bin must still exist: %v", err)
+		}
+	})
+}

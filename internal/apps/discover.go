@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"os/exec"
@@ -16,11 +17,13 @@ import (
 // CommandRunner executes an external command and returns its stdout bytes.
 type CommandRunner func(name string, args ...string) ([]byte, error)
 
-// Discoverer finds installed applications across Flatpak, RPM, and AppImage sources.
+// Discoverer finds installed applications across Flatpak, RPM, AppImage, and local sources.
 type Discoverer struct {
-	Run          CommandRunner
-	DesktopDirs  []string
-	AppImageDirs []string
+	Run           CommandRunner
+	DesktopDirs   []string
+	AppImageDirs  []string
+	HomeDir       string
+	LocalPrefixes []string
 }
 
 // NewDiscoverer returns a Discoverer configured with standard Fedora paths
@@ -30,18 +33,22 @@ func NewDiscoverer() *Discoverer {
 
 	desktopDirs := []string{"/usr/share/applications"}
 	var appImageDirs []string
+	localPrefixes := []string{"/opt", "/usr/local"}
 	if home != "" {
 		desktopDirs = append(desktopDirs, filepath.Join(home, ".local", "share", "applications"))
 		appImageDirs = []string{
 			filepath.Join(home, "Applications"),
 			filepath.Join(home, "Downloads"),
 		}
+		localPrefixes = append(localPrefixes, filepath.Join(home, ".local"), home)
 	}
 
 	return &Discoverer{
-		Run:          defaultRunner,
-		DesktopDirs:  desktopDirs,
-		AppImageDirs: appImageDirs,
+		Run:           defaultRunner,
+		DesktopDirs:   desktopDirs,
+		AppImageDirs:  appImageDirs,
+		HomeDir:       home,
+		LocalPrefixes: localPrefixes,
 	}
 }
 
@@ -54,8 +61,9 @@ func defaultRunner(name string, args ...string) ([]byte, error) {
 	return exec.Command(name, args...).Output()
 }
 
-// Discover scans Flatpak, RPM desktop apps, and AppImages, returning a
-// deduplicated list sorted case-insensitively by Name alongside any warnings.
+// Discover scans Flatpak, RPM desktop apps, AppImages, and standalone local
+// desktop apps, returning a deduplicated list sorted case-insensitively by Name
+// alongside any warnings.
 func (d *Discoverer) Discover() ([]App, []Warning, error) {
 	run := d.Run
 	if run == nil {
@@ -71,7 +79,10 @@ func (d *Discoverer) Discover() ([]App, []Warning, error) {
 	all = append(all, flatpakApps...)
 	warnings = append(warnings, flatpakWarnings...)
 
-	rpmApps, rpmWarnings := discoverRPM(run, d.DesktopDirs)
+	desktopEntries, desktopWarnings := scanAllDesktopEntries(d.DesktopDirs)
+	warnings = append(warnings, desktopWarnings...)
+
+	rpmApps, matchedDesktops, rpmWarnings := discoverRPMFromEntries(run, desktopEntries)
 	all = append(all, rpmApps...)
 	warnings = append(warnings, rpmWarnings...)
 
@@ -79,8 +90,22 @@ func (d *Discoverer) Discover() ([]App, []Warning, error) {
 	all = append(all, appImages...)
 	warnings = append(warnings, appImageWarnings...)
 
+	localApps := discoverLocalDesktopApps(desktopEntries, matchedDesktops, all, d.effectiveLocalPrefixes(), d.HomeDir)
+	all = append(all, localApps...)
+
 	result := deduplicateAndSort(all)
 	return result, warnings, nil
+}
+
+func (d *Discoverer) effectiveLocalPrefixes() []string {
+	if len(d.LocalPrefixes) > 0 {
+		return d.LocalPrefixes
+	}
+	prefixes := []string{"/opt", "/usr/local"}
+	if d.HomeDir != "" {
+		prefixes = append(prefixes, filepath.Join(d.HomeDir, ".local"), d.HomeDir)
+	}
+	return prefixes
 }
 
 func discoverFlatpak(run CommandRunner) ([]App, []Warning) {
@@ -147,7 +172,7 @@ type desktopEntry struct {
 	IsFlatpak   bool
 }
 
-func discoverRPM(run CommandRunner, desktopDirs []string) ([]App, []Warning) {
+func scanAllDesktopEntries(desktopDirs []string) ([]desktopEntry, []Warning) {
 	var (
 		entries  []desktopEntry
 		warnings []Warning
@@ -172,30 +197,269 @@ func discoverRPM(run CommandRunner, desktopDirs []string) ([]App, []Warning) {
 		entries = append(entries, dirEntries...)
 	}
 
+	return entries, warnings
+}
+
+func discoverRPMFromEntries(run CommandRunner, entries []desktopEntry) ([]App, map[string]struct{}, []Warning) {
+	matched := make(map[string]struct{})
 	if len(entries) == 0 {
-		return nil, warnings
+		return nil, matched, nil
 	}
 
 	out, err := run("rpm", "-qa", "--queryformat", "%{NAME}\t%{SIZE}\n")
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
-			warnings = append(warnings, Warning{
+			return nil, matched, []Warning{{
 				Source:  SourceRPM,
 				Message: "rpm not found; skipping RPM apps",
-			})
-			return nil, warnings
+			}}
 		}
-		warnings = append(warnings, Warning{
+		return nil, matched, []Warning{{
 			Source:  SourceRPM,
 			Message: "failed to query RPM packages",
 			Err:     err,
-		})
-		return nil, warnings
+		}}
 	}
 
 	rpmPackages := parseRPMOutput(string(out))
-	apps := matchDesktopToRPM(entries, rpmPackages)
-	return apps, warnings
+	apps, matched := matchDesktopToRPMWithSet(entries, rpmPackages)
+	return apps, matched, nil
+}
+
+func matchDesktopToRPMWithSet(entries []desktopEntry, rpmPkgs map[string]rpmInfo) ([]App, map[string]struct{}) {
+	matched := make(map[string]struct{})
+	var apps []App
+	for _, entry := range entries {
+		if entry.IsFlatpak {
+			continue
+		}
+		info, ok := findMatchingRPM(entry, rpmPkgs)
+		if !ok {
+			continue
+		}
+		if entry.DesktopFile != "" {
+			matched[filepath.Clean(entry.DesktopFile)] = struct{}{}
+		}
+		apps = append(apps, App{
+			ID:          info.name,
+			Name:        entry.Name,
+			Source:      SourceRPM,
+			SizeBytes:   info.size,
+			ExecPath:    entry.ExecPath,
+			DesktopFile: entry.DesktopFile,
+		})
+	}
+	return apps, matched
+}
+
+func discoverLocalDesktopApps(entries []desktopEntry, matchedDesktops map[string]struct{}, existing []App, prefixes []string, home string) []App {
+	knownDesktops := make(map[string]struct{}, len(matchedDesktops)+len(existing))
+	for p := range matchedDesktops {
+		knownDesktops[filepath.Clean(p)] = struct{}{}
+	}
+	knownExecs := make(map[string]struct{}, len(existing)*2)
+	knownFlatpakIDs := make(map[string]struct{})
+	for _, a := range existing {
+		if a.DesktopFile != "" {
+			knownDesktops[filepath.Clean(a.DesktopFile)] = struct{}{}
+		}
+		if a.ExecPath != "" {
+			cleanExec := filepath.Clean(a.ExecPath)
+			knownExecs[cleanExec] = struct{}{}
+			if resolved, err := filepath.EvalSymlinks(cleanExec); err == nil {
+				knownExecs[filepath.Clean(resolved)] = struct{}{}
+			}
+		}
+		if a.Source == SourceFlatpak {
+			knownFlatpakIDs[strings.ToLower(a.ID)] = struct{}{}
+		}
+	}
+
+	var (
+		localApps   []App
+		seenIDs     = make(map[string]struct{})
+		seenExecs   = make(map[string]struct{})
+		seenDesktop = make(map[string]struct{})
+	)
+
+	for _, entry := range entries {
+		if entry.IsFlatpak {
+			continue
+		}
+		cleanDesktop := filepath.Clean(entry.DesktopFile)
+		if _, skip := knownDesktops[cleanDesktop]; skip {
+			continue
+		}
+		if _, skip := seenDesktop[cleanDesktop]; skip {
+			continue
+		}
+
+		// Skip Flatpak-exported .desktop files whose basename matches a known Flatpak ID.
+		stem := strings.TrimSuffix(filepath.Base(cleanDesktop), filepath.Ext(cleanDesktop))
+		if _, isFP := knownFlatpakIDs[strings.ToLower(stem)]; isFP {
+			continue
+		}
+
+		if entry.ExecPath == "" {
+			continue
+		}
+		execPath := entry.ExecPath
+		if !filepath.IsAbs(execPath) {
+			resolved, err := exec.LookPath(execPath)
+			if err != nil {
+				continue
+			}
+			execPath = resolved
+		}
+		execPath = filepath.Clean(execPath)
+
+		info, err := os.Stat(execPath)
+		if err != nil || info.IsDir() {
+			continue
+		}
+
+		resolvedExec := execPath
+		if r, err := filepath.EvalSymlinks(execPath); err == nil {
+			resolvedExec = filepath.Clean(r)
+		}
+
+		if _, skip := knownExecs[execPath]; skip {
+			continue
+		}
+		if _, skip := knownExecs[resolvedExec]; skip {
+			continue
+		}
+		if _, skip := seenExecs[resolvedExec]; skip {
+			continue
+		}
+
+		if !isUnderAnyPrefix(resolvedExec, prefixes) && !isUnderAnyPrefix(execPath, prefixes) {
+			continue
+		}
+
+		id := strings.ToLower(stem)
+		if id == "" {
+			id = strings.ToLower(filepath.Base(resolvedExec))
+		}
+		if _, dup := seenIDs[id]; dup {
+			continue
+		}
+
+		size := measureLocalAppSize(resolvedExec, home)
+
+		seenIDs[id] = struct{}{}
+		seenExecs[resolvedExec] = struct{}{}
+		seenDesktop[cleanDesktop] = struct{}{}
+
+		localApps = append(localApps, App{
+			ID:          id,
+			Name:        entry.Name,
+			Source:      SourceLocal,
+			SizeBytes:   size,
+			ExecPath:    execPath,
+			DesktopFile: entry.DesktopFile,
+		})
+	}
+
+	return localApps
+}
+
+func isUnderAnyPrefix(path string, prefixes []string) bool {
+	clean := filepath.Clean(path)
+	for _, p := range prefixes {
+		if p == "" {
+			continue
+		}
+		cp := filepath.Clean(p)
+		if cp == "/" {
+			continue
+		}
+		if strings.HasPrefix(clean, cp+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// measureLocalAppSize estimates the disk usage of a standalone local app
+// without following symlink loops. If the resolved binary lives inside a
+// dedicated per-app directory (e.g. ~/.local/share/f-man/apps/<slug>, /opt/<slug>,
+// or ~/<appdir>), it measures that directory; otherwise it returns the file size.
+func measureLocalAppSize(resolvedExec, home string) int64 {
+	if appDir := inferAppDir(resolvedExec, home); appDir != "" {
+		return safeDirSize(appDir)
+	}
+	info, err := os.Lstat(resolvedExec)
+	if err != nil {
+		return 0
+	}
+	return info.Size()
+}
+
+func inferAppDir(resolvedExec, home string) string {
+	clean := filepath.Clean(resolvedExec)
+	if home != "" {
+		cleanHome := filepath.Clean(home)
+		// ~/.local/share/f-man/apps/<slug>/...
+		fmanApps := filepath.Join(cleanHome, ".local", "share", "f-man", "apps")
+		if sub, ok := firstChildDir(clean, fmanApps); ok {
+			return sub
+		}
+		// Avoid treating ~/.local/bin, ~/Applications, ~/Downloads directly as app dirs.
+		localBin := filepath.Join(cleanHome, ".local", "bin")
+		if strings.HasPrefix(clean, localBin+string(filepath.Separator)) {
+			return ""
+		}
+		appsFolder := filepath.Join(cleanHome, "Applications")
+		if strings.HasPrefix(clean, appsFolder+string(filepath.Separator)) {
+			return ""
+		}
+		// Direct per-app folder under home (e.g. ~/kiro/kiro or ~/kiro/bin/kiro),
+		// skipping hidden dotfiles/dirs like ~/.local or ~/.config.
+		rel, err := filepath.Rel(cleanHome, clean)
+		if err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			parts := strings.Split(rel, string(filepath.Separator))
+			if len(parts) >= 2 && !strings.HasPrefix(parts[0], ".") {
+				return filepath.Join(cleanHome, parts[0])
+			}
+		}
+	}
+
+	// /opt/<slug>/...
+	if sub, ok := firstChildDir(clean, "/opt"); ok {
+		return sub
+	}
+	return ""
+}
+
+func firstChildDir(path, root string) (string, bool) {
+	cleanRoot := filepath.Clean(root)
+	prefix := cleanRoot + string(filepath.Separator)
+	if !strings.HasPrefix(path, prefix) {
+		return "", false
+	}
+	rest := strings.TrimPrefix(path, prefix)
+	parts := strings.Split(rest, string(filepath.Separator))
+	if len(parts) < 2 || parts[0] == "" {
+		return "", false
+	}
+	return filepath.Join(cleanRoot, parts[0]), true
+}
+
+func safeDirSize(root string) int64 {
+	var total int64
+	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		total += info.Size()
+		return nil
+	})
+	return total
 }
 
 type rpmInfo struct {
