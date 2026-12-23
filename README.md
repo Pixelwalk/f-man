@@ -24,3 +24,16 @@ A terminal-based system utility and package manager for Linux distributions (cur
 git clone [https://github.com/Pixelwalk/f-man.git](https://github.com/Pixelwalk/f-man.git)
 cd f-man
 make build && make install
+
+Download the package for your distribution from the [v1.0.0 Release](https://github.com/Pixelwalk/f-man/releases/tag/v1.0.0) and install it:
+
+- **Fedora / RHEL (`x86_64`):**
+  `sudo dnf install ./f-man_1.0.0_x86_64.rpm`
+- **Debian / Ubuntu / Mint (`amd64`):**
+  `sudo apt install ./f-man_1.0.0_amd64.deb`
+- **Arch / Manjaro / EndeavourOS (`x86_64`):**
+  `sudo pacman -U ./f-man_1.0.0_x86_64.pkg.tar.zst`
+
+*(ARM64 / `aarch64` packages and standalone static binaries are also attached to the release.)*
+
+Once installed, run `f-man` from any terminal.
