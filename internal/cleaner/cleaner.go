@@ -653,9 +653,13 @@ func (c *Cleaner) pacmanCacheDirs() []string {
 func (c *Cleaner) protectedPaths() map[string]struct{} {
 	protected := map[string]struct{}{
 		"/":                {},
+		"/bin":             {},
+		"/sbin":            {},
 		"/tmp":             {},
 		"/opt":             {},
 		"/usr":             {},
+		"/usr/bin":         {},
+		"/usr/sbin":        {},
 		"/usr/local":       {},
 		"/usr/local/bin":   {},
 		"/usr/local/share": {},
@@ -730,6 +734,15 @@ func (c *Cleaner) uninstallLocal(app apps.App, dryRun bool, res *ActionResult) e
 		}
 	}
 
+	// Never target a system interpreter binary (e.g. /usr/bin/python3, /usr/bin/env, /bin/bash).
+	if isSystemInterpreter(execClean) || isSystemInterpreter(resolvedExec) {
+		res.Warnings = append(res.Warnings, apps.Warning{
+			Source:  apps.SourceLocal,
+			Message: fmt.Sprintf("refusing to target system interpreter %q", app.ExecPath),
+		})
+		return nil
+	}
+
 	appDir := inferLocalAppDir(resolvedExec, c.HomeDir)
 	if appDir != "" {
 		if _, blocked := protected[filepath.Clean(appDir)]; blocked {
@@ -781,6 +794,21 @@ func (c *Cleaner) uninstallLocal(app apps.App, dryRun bool, res *ActionResult) e
 	}
 
 	return nil
+}
+
+func isSystemInterpreter(path string) bool {
+	dir := filepath.Dir(filepath.Clean(path))
+	switch dir {
+	case "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin":
+	default:
+		return false
+	}
+	base := strings.ToLower(filepath.Base(path))
+	switch base {
+	case "env", "python", "python3", "bash", "sh", "zsh", "node", "ruby", "perl":
+		return true
+	}
+	return strings.HasPrefix(base, "python3.") || strings.HasPrefix(base, "python2.")
 }
 
 func inferLocalAppDir(resolvedExec, home string) string {

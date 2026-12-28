@@ -464,3 +464,81 @@ func TestDiscoverDEBAndPacman(t *testing.T) {
 		}
 	})
 }
+
+func TestDiscoverInterpreterLaunchedLocalApps(t *testing.T) {
+	home := t.TempDir()
+	optDir := filepath.Join(t.TempDir(), "opt")
+	userDesktop := filepath.Join(home, ".local", "share", "applications")
+
+	pyDir := filepath.Join(home, ".local", "share", "myapp")
+	optAppDir := filepath.Join(optDir, "myapp")
+	shDir := filepath.Join(home, "apps", "tool")
+
+	for _, dir := range []string{userDesktop, pyDir, optAppDir, shDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pyScript := filepath.Join(pyDir, "main.py")
+	optScript := filepath.Join(optAppDir, "app.py")
+	shScript := filepath.Join(shDir, "run.sh")
+
+	for p, n := range map[string]int{pyScript: 250, optScript: 350, shScript: 150} {
+		if err := os.WriteFile(p, make([]byte, n), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeDesktop := func(name, content string) string {
+		p := filepath.Join(userDesktop, name)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	writeDesktop("pyapp.desktop", "[Desktop Entry]\nType=Application\nName=PyApp\nExec=python3 "+pyScript+"\n")
+	writeDesktop("optpy.desktop", "[Desktop Entry]\nType=Application\nName=OptPy\nExec=/usr/bin/env python3 "+optScript+" %U\n")
+	writeDesktop("shelltool.desktop", "[Desktop Entry]\nType=Application\nName=ShellTool\nExec=bash "+shScript+"\n")
+	// Plain interpreter with no local script must be skipped.
+	writeDesktop("barepython.desktop", "[Desktop Entry]\nType=Application\nName=BarePython\nExec=/usr/bin/python3\n")
+	// Inline code (-c) must be skipped.
+	writeDesktop("inlinepy.desktop", "[Desktop Entry]\nType=Application\nName=InlinePy\nExec=python3 -c 'print(1)'\n")
+
+	d := &Discoverer{
+		HomeDir:       home,
+		DesktopDirs:   []string{userDesktop},
+		LocalPrefixes: []string{optDir, filepath.Join(home, ".local"), home},
+		Run: func(name string, args ...string) ([]byte, error) {
+			return nil, exec.ErrNotFound
+		},
+	}
+
+	got, _, err := d.Discover()
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+
+	want := map[string]string{
+		"OptPy":     optScript,
+		"PyApp":     pyScript,
+		"ShellTool": shScript,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d apps (%+v), want %d", len(got), got, len(want))
+	}
+	for _, a := range got {
+		wantExec, ok := want[a.Name]
+		if !ok {
+			t.Errorf("unexpected app discovered: %+v", a)
+			continue
+		}
+		if a.Source != SourceLocal {
+			t.Errorf("%s Source = %q, want SourceLocal", a.Name, a.Source)
+		}
+		if a.ExecPath != wantExec {
+			t.Errorf("%s ExecPath = %q, want %q", a.Name, a.ExecPath, wantExec)
+		}
+	}
+}

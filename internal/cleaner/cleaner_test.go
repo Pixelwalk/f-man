@@ -570,3 +570,51 @@ func TestOrphanPackageCleanup(t *testing.T) {
 		}
 	})
 }
+
+func TestUninstallLocalNeverTargetsSystemInterpreter(t *testing.T) {
+	home := t.TempDir()
+	desktopPath := filepath.Join(home, ".local", "share", "applications", "bad-interp.desktop")
+	writeSizedFile(t, desktopPath, 60)
+
+	var ranCmd bool
+	c := &Cleaner{
+		HomeDir: home,
+		Run: func(name string, args ...string) ([]byte, error) {
+			ranCmd = true
+			return nil, nil
+		},
+	}
+
+	for _, interp := range []string{"/usr/bin/python3", "/usr/bin/env", "/bin/bash"} {
+		res := c.UninstallApp(UninstallOptions{
+			App: apps.App{
+				ID:          "interp",
+				Name:        "Interp",
+				Source:      apps.SourceLocal,
+				ExecPath:    interp,
+				DesktopFile: desktopPath,
+			},
+		})
+		if res.Err != nil {
+			t.Fatalf("unexpected err for %s: %v", interp, res.Err)
+		}
+		if ranCmd {
+			t.Errorf("must never invoke command to delete interpreter %s", interp)
+		}
+		var sawWarning bool
+		for _, w := range res.Warnings {
+			if strings.Contains(w.Message, "system interpreter") {
+				sawWarning = true
+			}
+		}
+		if !sawWarning {
+			t.Errorf("expected system interpreter warning for %s, got %v", interp, res.Warnings)
+		}
+		if _, err := os.Stat(interp); err != nil {
+			// Skip check only if interpreter doesn't exist in this container.
+			if !os.IsNotExist(err) {
+				t.Errorf("interpreter %s stat error: %v", interp, err)
+			}
+		}
+	}
+}

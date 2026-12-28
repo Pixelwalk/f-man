@@ -187,6 +187,7 @@ func parseFlatpakOutput(output string) []App {
 type desktopEntry struct {
 	Name        string
 	ExecPath    string
+	ExecLine    string
 	DesktopFile string
 	IsFlatpak   bool
 }
@@ -428,27 +429,9 @@ func discoverLocalDesktopApps(entries []desktopEntry, matchedDesktops map[string
 			continue
 		}
 
-		if entry.ExecPath == "" {
+		execPath, resolvedExec, ok := resolveLocalExecTarget(entry, prefixes, home)
+		if !ok {
 			continue
-		}
-		execPath := entry.ExecPath
-		if !filepath.IsAbs(execPath) {
-			resolved, err := exec.LookPath(execPath)
-			if err != nil {
-				continue
-			}
-			execPath = resolved
-		}
-		execPath = filepath.Clean(execPath)
-
-		info, err := os.Stat(execPath)
-		if err != nil || info.IsDir() {
-			continue
-		}
-
-		resolvedExec := execPath
-		if r, err := filepath.EvalSymlinks(execPath); err == nil {
-			resolvedExec = filepath.Clean(r)
 		}
 
 		if _, skip := knownExecs[execPath]; skip {
@@ -458,10 +441,6 @@ func discoverLocalDesktopApps(entries []desktopEntry, matchedDesktops map[string
 			continue
 		}
 		if _, skip := seenExecs[resolvedExec]; skip {
-			continue
-		}
-
-		if !isUnderAnyPrefix(resolvedExec, prefixes) && !isUnderAnyPrefix(execPath, prefixes) {
 			continue
 		}
 
@@ -490,6 +469,159 @@ func discoverLocalDesktopApps(entries []desktopEntry, matchedDesktops map[string
 	}
 
 	return localApps
+}
+
+var interpreterNames = map[string]struct{}{
+	"env":     {},
+	"python":  {},
+	"python3": {},
+	"bash":    {},
+	"sh":      {},
+	"zsh":     {},
+	"node":    {},
+	"ruby":    {},
+	"perl":    {},
+}
+
+func isInterpreterName(tok string) bool {
+	base := strings.ToLower(filepath.Base(tok))
+	if _, ok := interpreterNames[base]; ok {
+		return true
+	}
+	if strings.HasPrefix(base, "python3.") || strings.HasPrefix(base, "python2.") {
+		return true
+	}
+	return false
+}
+
+// resolveLocalExecTarget resolves a .desktop entry's target executable or
+// script path, unwrapping system interpreters/wrappers (env, python3, bash,
+// sh, zsh, node, ruby, perl) to locate a local script under prefixes.
+func resolveLocalExecTarget(entry desktopEntry, prefixes []string, home string) (execPath, resolvedExec string, ok bool) {
+	// Prefer parsing the full Exec= line when available so interpreter-launched
+	// local scripts can be extracted.
+	if strings.TrimSpace(entry.ExecLine) != "" {
+		tokens := splitExecTokens(entry.ExecLine)
+		if target, found := extractTargetFromTokens(tokens, prefixes, home); found {
+			execPath = filepath.Clean(target)
+			resolvedExec = execPath
+			if r, err := filepath.EvalSymlinks(execPath); err == nil {
+				resolvedExec = filepath.Clean(r)
+			}
+			return execPath, resolvedExec, true
+		}
+		// If the command starts with a known interpreter and no local script
+		// was found, skip it rather than falling back to /usr/bin/python3 etc.
+		for _, tok := range tokens {
+			if tok == "" || strings.HasPrefix(tok, "%") {
+				continue
+			}
+			if strings.Contains(tok, "=") && !strings.HasPrefix(tok, "/") {
+				continue
+			}
+			if isInterpreterName(tok) {
+				return "", "", false
+			}
+			break
+		}
+	}
+
+	if entry.ExecPath == "" {
+		return "", "", false
+	}
+	execPath = entry.ExecPath
+	if !filepath.IsAbs(execPath) {
+		resolved, err := exec.LookPath(execPath)
+		if err != nil {
+			return "", "", false
+		}
+		execPath = resolved
+	}
+	execPath = filepath.Clean(execPath)
+
+	info, err := os.Stat(execPath)
+	if err != nil || info.IsDir() {
+		return "", "", false
+	}
+
+	resolvedExec = execPath
+	if r, err := filepath.EvalSymlinks(execPath); err == nil {
+		resolvedExec = filepath.Clean(r)
+	}
+
+	if !isUnderAnyPrefix(resolvedExec, prefixes) && !isUnderAnyPrefix(execPath, prefixes) {
+		return "", "", false
+	}
+	return execPath, resolvedExec, true
+}
+
+func extractTargetFromTokens(tokens []string, prefixes []string, home string) (string, bool) {
+	inWrapper := false
+	skipNext := false
+
+	for _, tok := range tokens {
+		if tok == "" || strings.HasPrefix(tok, "%") {
+			continue
+		}
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		// Skip env variable assignments like FOO=bar.
+		if strings.Contains(tok, "=") && !strings.HasPrefix(tok, "/") {
+			continue
+		}
+
+		if !inWrapper {
+			if isInterpreterName(tok) {
+				inWrapper = true
+				continue
+			}
+			// Not an interpreter-launched command.
+			return "", false
+		}
+
+		// Inside an interpreter/wrapper command: handle chained interpreters
+		// (e.g., /usr/bin/env python3 /opt/myapp/app.py).
+		if isInterpreterName(tok) {
+			continue
+		}
+
+		// Flags passed to env/interpreter.
+		if strings.HasPrefix(tok, "-") {
+			switch tok {
+			case "-c", "-m", "-e", "--eval":
+				// Inline code or module execution — no standalone local script file.
+				return "", false
+			case "-u", "-C", "--unset", "--chdir":
+				// env flags that consume the following argument.
+				skipNext = true
+			}
+			continue
+		}
+
+		candidate := tok
+		if strings.HasPrefix(candidate, "~/") && home != "" {
+			candidate = filepath.Join(home, candidate[2:])
+		}
+		if !filepath.IsAbs(candidate) {
+			continue
+		}
+		clean := filepath.Clean(candidate)
+		info, err := os.Stat(clean)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		resolved := clean
+		if r, err := filepath.EvalSymlinks(clean); err == nil {
+			resolved = filepath.Clean(r)
+		}
+		if isUnderAnyPrefix(resolved, prefixes) || isUnderAnyPrefix(clean, prefixes) {
+			return clean, true
+		}
+	}
+
+	return "", false
 }
 
 func isUnderAnyPrefix(path string, prefixes []string) bool {
@@ -776,6 +908,7 @@ func parseDesktopFile(path string) (desktopEntry, bool, error) {
 	return desktopEntry{
 		Name:        name,
 		ExecPath:    execPath,
+		ExecLine:    execLine,
 		DesktopFile: path,
 		IsFlatpak:   isFlatpak,
 	}, true, nil
