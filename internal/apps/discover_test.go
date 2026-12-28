@@ -542,3 +542,44 @@ func TestDiscoverInterpreterLaunchedLocalApps(t *testing.T) {
 		}
 	}
 }
+
+func TestFlatpakNameEnrichedFromExportedDesktopFile(t *testing.T) {
+	exportDir := t.TempDir()
+	desktopPath := filepath.Join(exportDir, "com.send.client.desktop")
+	content := `[Desktop Entry]
+Name=Send
+Comment=Secure, native email client
+Exec=/usr/bin/flatpak run --branch=master --arch=x86_64 --command=send-mail-wrapper com.send.client
+Icon=com.send.client
+Terminal=false
+Type=Application
+Categories=Network;Email;
+StartupNotify=true
+StartupWMClass=com.send.client
+X-Flatpak=com.send.client
+`
+	if err := os.WriteFile(desktopPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d := &Discoverer{
+		FlatpakExportDirs: []string{exportDir},
+		Run: func(name string, args ...string) ([]byte, error) {
+			if name == "flatpak" {
+				return []byte("com.send.client\tclient\t39.5 MB\n"), nil
+			}
+			return nil, exec.ErrNotFound
+		},
+	}
+
+	got, _, err := d.Discover()
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d apps (%+v), want 1", len(got), got)
+	}
+	if got[0].ID != "com.send.client" || got[0].Name != "Send" || got[0].Source != SourceFlatpak || got[0].DesktopFile != desktopPath {
+		t.Errorf("unexpected Send flatpak entry: %+v", got[0])
+	}
+}

@@ -19,11 +19,12 @@ type CommandRunner func(name string, args ...string) ([]byte, error)
 
 // Discoverer finds installed applications across Flatpak, RPM, AppImage, and local sources.
 type Discoverer struct {
-	Run           CommandRunner
-	DesktopDirs   []string
-	AppImageDirs  []string
-	HomeDir       string
-	LocalPrefixes []string
+	Run               CommandRunner
+	DesktopDirs       []string
+	FlatpakExportDirs []string
+	AppImageDirs      []string
+	HomeDir           string
+	LocalPrefixes     []string
 }
 
 // NewDiscoverer returns a Discoverer configured with standard Linux paths
@@ -32,10 +33,12 @@ func NewDiscoverer() *Discoverer {
 	home, _ := os.UserHomeDir()
 
 	desktopDirs := []string{"/usr/share/applications"}
+	flatpakExportDirs := []string{"/var/lib/flatpak/exports/share/applications"}
 	var appImageDirs []string
 	localPrefixes := []string{"/opt", "/usr/local"}
 	if home != "" {
 		desktopDirs = append(desktopDirs, filepath.Join(home, ".local", "share", "applications"))
+		flatpakExportDirs = append([]string{filepath.Join(home, ".local", "share", "flatpak", "exports", "share", "applications")}, flatpakExportDirs...)
 		appImageDirs = []string{
 			filepath.Join(home, "Applications"),
 			filepath.Join(home, "Downloads"),
@@ -44,11 +47,12 @@ func NewDiscoverer() *Discoverer {
 	}
 
 	return &Discoverer{
-		Run:           defaultRunner,
-		DesktopDirs:   desktopDirs,
-		AppImageDirs:  appImageDirs,
-		HomeDir:       home,
-		LocalPrefixes: localPrefixes,
+		Run:               defaultRunner,
+		DesktopDirs:       desktopDirs,
+		FlatpakExportDirs: flatpakExportDirs,
+		AppImageDirs:      appImageDirs,
+		HomeDir:           home,
+		LocalPrefixes:     localPrefixes,
 	}
 }
 
@@ -76,6 +80,7 @@ func (d *Discoverer) Discover() ([]App, []Warning, error) {
 	)
 
 	flatpakApps, flatpakWarnings := discoverFlatpak(run)
+	enrichFlatpakNames(flatpakApps, d.FlatpakExportDirs)
 	all = append(all, flatpakApps...)
 	warnings = append(warnings, flatpakWarnings...)
 
@@ -125,6 +130,36 @@ func (d *Discoverer) effectiveLocalPrefixes() []string {
 		prefixes = append(prefixes, filepath.Join(d.HomeDir, ".local"), d.HomeDir)
 	}
 	return prefixes
+}
+
+// enrichFlatpakNames replaces fallback Flatpak list names (such as "client"
+// for locally-built Flatpaks lacking AppStream metadata) with the Name= from
+// their exported .desktop file when available.
+func enrichFlatpakNames(flatpakApps []App, exportDirs []string) {
+	if len(flatpakApps) == 0 || len(exportDirs) == 0 {
+		return
+	}
+	for i := range flatpakApps {
+		id := flatpakApps[i].ID
+		if id == "" {
+			continue
+		}
+		for _, dir := range exportDirs {
+			if dir == "" {
+				continue
+			}
+			desktopPath := filepath.Join(dir, id+".desktop")
+			entry, ok, err := parseDesktopFile(desktopPath)
+			if err != nil || !ok {
+				continue
+			}
+			if entry.Name != "" {
+				flatpakApps[i].Name = entry.Name
+			}
+			flatpakApps[i].DesktopFile = desktopPath
+			break
+		}
+	}
 }
 
 func discoverFlatpak(run CommandRunner) ([]App, []Warning) {
